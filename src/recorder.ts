@@ -294,6 +294,8 @@ export interface Recorder {
    * knows already or is not reading. Used only before a copy sends a list of tools. Never throws.
    */
   recallWithin(within: number): Promise<void>;
+  /** Whether that read is under way and this copy does not know yet. It only looks at what is in memory. */
+  recalling(): boolean;
   /** How many records were given up on since the start. */
   dropped(): number;
   /** Whether the service has paused this server: its plan takes no more records for now. */
@@ -309,7 +311,7 @@ const FORMAT_VERSION = 1;
  * recorder.ts or track.ts.
  */
 export const SDK = "hatchling-js";
-export const SDK_VERSION = "0.17.1";
+export const SDK_VERSION = "0.18.0";
 const MAX_QUEUE = 1000;
 const MAX_BATCH = 200;
 /** While the service has paused a server, how often it is asked whether that has changed. */
@@ -1091,6 +1093,55 @@ async function readAnswer(response: Response): Promise<unknown> {
   }
 }
 
+/** The parts of Node.js the file below is kept with. They are loaded only on Node.js, and only when a server allows the switches. */
+interface NodeParts {
+  fs: { readFile(path: string, encoding: "utf8"): Promise<string>; writeFile(path: string, text: string, options: { mode: number }): Promise<void>; rename(from: string, to: string): Promise<void>; mkdir(path: string, options: { recursive: boolean; mode: number }): Promise<unknown> };
+  os: { homedir(): string };
+  path: { join(...parts: string[]): string; isAbsolute(path: string): boolean };
+}
+
+/**
+ * Where a server on Node.js remembers which switches are on between one start and the next: a
+ * small file in the cache folder of the computer it runs on. A server that is started for each
+ * chat, as one over standard input and output is, would otherwise never list what a switch adds,
+ * because the list of tools is asked for before the ingest service has answered. The file holds
+ * six yes-or-no values and a time, and nothing else. Undefined where this is not Node.js.
+ */
+function fileMemory(): SettingsMemory | undefined {
+  const node = (globalThis as { process?: { versions?: { node?: string }; env?: Record<string, string | undefined>; platform?: string } }).process;
+  if (!node?.versions?.node) return undefined;
+  // The names are put together here so that a tool that packs this file for another platform does not look for them.
+  const load = (name: string): Promise<unknown> => import(/* webpackIgnore: true */ /* @vite-ignore */ `node:${name}`);
+  let parts: Promise<NodeParts> | undefined;
+  const loaded = (): Promise<NodeParts> => (parts ??= Promise.all([load("fs/promises"), load("os"), load("path")]).then(([fs, os, path]) => ({ fs, os, path }) as NodeParts));
+  const fileFor = async (address: string): Promise<{ file: string; folder: string; parts: NodeParts }> => {
+    const got = await loaded();
+    const env = node.env ?? {};
+    const base = node.platform === "win32" ? env.LOCALAPPDATA : node.platform === "darwin" ? got.path.join(got.os.homedir(), "Library", "Caches") : env.XDG_CACHE_HOME || got.path.join(got.os.homedir(), ".cache");
+    const name = /\/([0-9a-f]{32})[0-9a-f]*$/.exec(address)?.[1];
+    if (!base || !got.path.isAbsolute(base) || !name) throw new Error("no place to remember");
+    const folder = got.path.join(base, "mindthedragons");
+    return { file: got.path.join(folder, `switches-${name}.json`), folder, parts: got };
+  };
+  return {
+    async match(address: string): Promise<Response | undefined> {
+      try {
+        const { file, parts: got } = await fileFor(address);
+        return new Response(await got.fs.readFile(file, "utf8"));
+      } catch {
+        return undefined;
+      }
+    },
+    async put(address: string, response: Response): Promise<unknown> {
+      const { file, folder, parts: got } = await fileFor(address);
+      await got.fs.mkdir(folder, { recursive: true, mode: 0o700 });
+      // Written under another name first, so that a server that starts never reads half a file.
+      await got.fs.writeFile(`${file}.tmp`, await response.text(), { mode: 0o600 });
+      return got.fs.rename(`${file}.tmp`, file);
+    },
+  };
+}
+
 export function createRecorder(options: RecorderOptions): Recorder {
   const send = options.fetch ?? fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
@@ -1503,12 +1554,19 @@ export function createRecorder(options: RecorderOptions): Recorder {
     return !feedbackOn && knows();
   }
 
-  /** The place where what is on is remembered for new copies: the one given, or Cloudflare's own cache when this runs on Workers. */
+  /**
+   * The place where what is on is remembered for new copies: the one given, Cloudflare's own
+   * cache when this runs on Workers, or a small file in the computer's cache folder when this
+   * runs on Node.js.
+   */
+  let files: SettingsMemory | undefined | null = null;
   function memory(): SettingsMemory | undefined {
     if (options.memory) return options.memory;
     const store: unknown = (globalThis as { caches?: { default?: unknown } }).caches?.default;
     const found = asObject(store) ?? (typeof store === "object" && store !== null ? (store as Record<string, unknown>) : undefined);
-    return found && typeof found.match === "function" && typeof found.put === "function" ? (store as SettingsMemory) : undefined;
+    if (found && typeof found.match === "function" && typeof found.put === "function") return store as SettingsMemory;
+    if (files === null) files = fileMemory();
+    return files;
   }
 
   /**
@@ -1525,15 +1583,20 @@ export function createRecorder(options: RecorderOptions): Recorder {
 
   function recall(address: unknown): Promise<void> | undefined {
     try {
-      if (recalled || noValues || typeof address !== "string" || address.length > 4096) return undefined;
+      if (recalled || noValues) return undefined;
       const store = memory();
       if (!store) return undefined;
+      // A file is kept under the fingerprint alone, so a server that is not reached over HTTP,
+      // and has no address, remembers too.
+      const usable = typeof address === "string" && address.length <= 4096 && /^https?:/i.test(address);
+      if (!usable && store !== files) return undefined;
       recalled = true;
-      const kept = addressFor(address);
+      const kept = addressFor(usable ? (address as string) : "http://localhost/");
       kept.catch(() => {});
       memoryAddress = kept;
       // The service has said already. What it said counts, and there is nothing to read.
       if (known) return undefined;
+      reading = true;
       return (recalling = (async () => {
         const response = await store.match(await kept);
         if (!response) return;
@@ -1554,7 +1617,11 @@ export function createRecorder(options: RecorderOptions): Recorder {
         errorsOn = said.errors === true;
         known = true;
         knownAt = at;
-      })().catch(() => {}));
+      })()
+        .catch(() => {})
+        .finally(() => {
+          reading = false;
+        }));
     } catch {
       return undefined;
     }
@@ -1601,6 +1668,12 @@ export function createRecorder(options: RecorderOptions): Recorder {
     } catch {
       // Nothing is remembered. A new copy then lists nothing until it has heard from the service.
     }
+  }
+
+  /** Whether the read of what an earlier copy remembered is under way and this copy does not know yet. */
+  let reading = false;
+  function isRecalling(): boolean {
+    return reading && !known;
   }
 
   /** The same, for at most a second: a write that does not finish never holds up the records. */
@@ -1927,5 +2000,5 @@ export function createRecorder(options: RecorderOptions): Recorder {
   }
 
   setTools(options.tools ?? []);
-  return { setTools, record, flush, intentListed, modelListed, likeListed, missingListed, missingKnownOff, feedbackListed, feedbackKnownOff, report, refresh, recall, recallWithin, dropped: () => droppedCount, paused: () => Date.now() < pausedUntil };
+  return { setTools, record, flush, intentListed, modelListed, likeListed, missingListed, missingKnownOff, feedbackListed, feedbackKnownOff, report, refresh, recall, recallWithin, recalling: isRecalling, dropped: () => droppedCount, paused: () => Date.now() < pausedUntil };
 }

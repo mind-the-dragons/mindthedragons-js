@@ -140,6 +140,10 @@ track(server, { key: process.env.MINDTHEDRAGONS_KEY, endpoint: "ENDPOINT", allow
 
 Without that word nothing in the Hatchling ever touches a request or an answer. With it, the Hatchling reads a request before your server runs so that it can take its own input out again, and it reads a list of tools before the list goes out. It never waits on the network. Everything it adds has a name that starts with `mindthedragons_`.
 
+A call to an added tool goes to your server first, so your own sign-in still decides who gets an answer. Your server has no such tool and says so, and only then does the agent get the added tool's answer. An answer in which your server refuses the request for another reason goes out as it is.
+
+So that a server that has just started knows which switches are on, the Hatchling remembers it: in the platform's own cache on Cloudflare Workers, and on Node.js in a small file in the cache folder of the computer it runs on (`mindthedragons/switches-….json`). It holds six yes-or-no values and a time, and nothing else.
+
 ## The plain function
 
 For a server the one line does not cover, your code tells a recorder about each tool call:

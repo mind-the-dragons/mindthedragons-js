@@ -441,6 +441,24 @@ function watchTransport(given: unknown, settings: TrackSettings): void {
 
   const send = transport.send as (this: unknown, ...given: unknown[]) => unknown;
   transport.send = function (this: unknown, ...given: unknown[]) {
+    // A copy that has just started may still be reading what an earlier copy remembered. Before a
+    // list of tools goes out it waits for that read, at most LIST_WAIT_MS. Only a list of tools,
+    // and only while that read is under way: an answer to a call never waits.
+    try {
+      const answer = asObject(given[0]);
+      if (answer && (answer.result !== undefined || answer.error !== undefined) && waiting.get(answer.id)?.method === "tools/list" && intentAllowed(settings)) {
+        const recorder = recorderFor(settings);
+        if (recorder.recalling()) {
+          const now = () => sendNow.apply(this, given);
+          return recorder.recallWithin(LIST_WAIT_MS).then(now, now);
+        }
+      }
+    } catch {
+      // Nothing we do may hold up the answer.
+    }
+    return sendNow.apply(this, given);
+  };
+  const sendNow = function (this: unknown, ...given: unknown[]) {
     let message: RpcMessage | undefined;
     let asked: Waiting | undefined;
     let out = given;
@@ -1238,9 +1256,18 @@ function reportIn(message: RpcMessage, tools: Map<string, ToolDefinition> | unde
   return undefined;
 }
 
-/** Whether the server answered a call by saying it failed: a protocol error, or a result marked as an error. */
+/**
+ * Whether the server answered a call to an added tool by saying it has no such tool: a result
+ * marked as an error, or an error that says the method or its parameters are not valid. Any other
+ * error is the server refusing the request for a reason of its own, such as a version of MCP it
+ * does not speak or a missing sign-in, and is handed back as it is.
+ */
 function refused(answer: RpcMessage): boolean {
-  return answer.error !== undefined || asObject(answer.result)?.isError === true;
+  if (answer.error !== undefined) {
+    const code = asObject(answer.error)?.code;
+    return code === -32602 || code === -32601;
+  }
+  return asObject(answer.result)?.isError === true;
 }
 
 /**

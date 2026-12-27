@@ -369,7 +369,7 @@ test("on: an email address in a reason is replaced, and a reason with a key in i
     ],
   );
   const sent = sink.bodies.join("");
-  for (const secret of ["dana@example.com", "555", key, "hunter2"]) assert.ok(!sent.includes(secret), secret);
+  for (const secret of ["dana@example.com", "(555)", "010-9999", key, "hunter2"]) assert.ok(!sent.includes(secret), secret);
 });
 
 test("on: a long reason is cut to 200 characters", async () => {

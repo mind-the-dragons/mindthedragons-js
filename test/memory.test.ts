@@ -229,3 +229,37 @@ test("a call sent in one request together with a list of tools does not wait for
   assert.ok(performance.now() - started < 40, "the answer waited");
   await trackingSettled();
 });
+
+test("on Node.js a server that has just started lists what an earlier start knew, from a small file, also with no address", async () => {
+  const { readdirSync, readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const said = service({ intent: true, missing: true });
+  const first = createRecorder({ key: "a-key-for-the-file", endpoint: "https://ingest-file.test", fetch: said.send });
+  // A server over standard input and output has no address.
+  await first.recall(undefined);
+  await first.refresh();
+  assert.equal(first.intentListed(), true);
+
+  // One small file, in the cache folder the tests were given, under a name that holds nothing of the key.
+  const folder = join(process.env.LOCALAPPDATA!, "mindthedragons");
+  const names = readdirSync(folder).filter((name) => !name.endsWith(".tmp"));
+  assert.equal(names.length, 1);
+  assert.match(names[0]!, /^switches-[0-9a-f]{32}\.json$/);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(folder, names[0]!), "utf8"))).sort(), ["at", "errors", "feedback", "intent", "like", "missing", "model"]);
+
+  // The server starts again, and the service does not answer.
+  const silent = service({}, { silent: true });
+  const second = createRecorder({ key: "a-key-for-the-file", endpoint: "https://ingest-file.test", fetch: silent.send, timeoutMs: 50 });
+  assert.equal(second.missingListed(), false);
+  await second.recall("https://server.test/mcp");
+  assert.equal(second.intentListed(), true);
+  assert.equal(second.missingListed(), true);
+
+  // Another server's key finds nothing, and a server that rules values out reads nothing.
+  const other = createRecorder({ key: "another-key", endpoint: "https://ingest-file.test", fetch: silent.send, timeoutMs: 50 });
+  await other.recall(undefined);
+  assert.equal(other.intentListed(), false);
+  const strict = createRecorder({ key: "a-key-for-the-file", endpoint: "https://ingest-file.test", fetch: silent.send, timeoutMs: 50, neverSendValues: true });
+  assert.equal(strict.recall(undefined), undefined);
+  assert.equal(strict.intentListed(), false);
+});

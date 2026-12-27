@@ -1,5 +1,10 @@
 # Changes
 
+## 0.18.0
+
+- On Node.js, a server that has just started lists what a switch adds at once: which switches are on is kept in a small file in the computer's cache folder. This matters most for a server over standard input and output, which starts for each chat.
+- A call to an added tool is answered only after the server said it has no such tool. An answer in which the server refuses the request for another reason goes out as it is.
+
 ## 0.17.1
 
 The first version in this repository.

@@ -317,3 +317,19 @@ for (const newest of [false, true]) {
     }
   });
 }
+
+test("on: a server that refuses the request for a reason of its own gets its own answer back, and nothing is reported", async () => {
+  const sink = await heard({ allowAppSwitches: true }, true);
+  // The server does not speak this version of MCP, or wants something else first. Its answer has
+  // status 200 and is not "no such tool".
+  for (const error of [{ code: -32022, message: "protocol version is not supported" }, { code: -32600, message: "not during initialization" }, { code: -32000, message: "sign in first" }]) {
+    const refusing = async (request: Request): Promise<Response> => {
+      const message = (await request.json()) as { id: number };
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: message.id, error }), { headers: { "Content-Type": "application/json" } });
+    };
+    const response = await track(refusing, sink.settings)(rpc("tools/call", REPORT), undefined, undefined);
+    assert.deepEqual(await response.json(), { jsonrpc: "2.0", id: 7, error });
+  }
+  await trackingSettled();
+  assert.equal(sink.records().filter((r) => r.type === "agent_report").length, 0);
+});
