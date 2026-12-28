@@ -2,7 +2,7 @@
 
 [Mind the Dragons](https://mindthedragons.com) shows the owner of an MCP server how AI apps use its tools: which tools are called, how often a call is rejected or fails, which input was not valid, and which AI apps the calls come from.
 
-The Hatchling is the part that runs on your server. It is one line in your code and one file with no dependencies.
+The Hatchling is the part that runs on your server. It is one line in your code and one package with no dependencies.
 
 - **It never slows or breaks a tool call.** It looks at each call after the answer has gone out.
 - **It sends no input values and nothing a tool sent back**, unless you turn that on yourself.
@@ -16,11 +16,10 @@ The Hatchling is the part that runs on your server. It is one line in your code 
 Read https://mindthedragons.com/setup.md and set up Mind the Dragons on this MCP server.
 ```
 
-**By hand.** Download the one file next to your server's code. A TypeScript project takes the types too.
+**By hand.** Add the package to your server. The types for TypeScript come with it.
 
 ```sh
-curl -fsSLO https://mindthedragons.com/hatchling/mindthedragons.js
-curl -fsSLO https://mindthedragons.com/hatchling/mindthedragons.d.ts
+npm install mindthedragons
 ```
 
 Your server's key and the address to send to (`endpoint`) come from Mind the Dragons when you add your server. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
@@ -32,7 +31,7 @@ Your server's key and the address to send to (`endpoint`) come from Mind the Dra
 **A server made with the official MCP SDK** (`@modelcontextprotocol/sdk` version 1, or `@modelcontextprotocol/server` version 2). Add the line right after the server is made, before it is connected. If your code makes a new server for each request, the line goes inside the function that makes it.
 
 ```js
-import { track } from "./mindthedragons.js";
+import { track } from "mindthedragons";
 
 const server = new McpServer({ name: "my-server", version: "1.0.0" });
 track(server, { key: process.env.MINDTHEDRAGONS_KEY, endpoint: "ENDPOINT" });
@@ -41,7 +40,7 @@ track(server, { key: process.env.MINDTHEDRAGONS_KEY, endpoint: "ENDPOINT" });
 **A Cloudflare Worker.** Wrap what the Worker exports. The key is only known when a request arrives, so the settings are a function of `env`.
 
 ```js
-import { track } from "./mindthedragons.js";
+import { track } from "mindthedragons";
 
 export default track(myWorker, (env) => ({ key: env.MINDTHEDRAGONS_KEY, endpoint: "ENDPOINT" }));
 ```
@@ -49,10 +48,12 @@ export default track(myWorker, (env) => ({ key: env.MINDTHEDRAGONS_KEY, endpoint
 **Another handler that takes a `Request` and returns a `Response`**, such as Hono. The handler can be a function or an object with a `fetch` method.
 
 ```js
-import { track } from "./mindthedragons.js";
+import { track } from "mindthedragons";
 
 export default track(myHandler, { key: process.env.MINDTHEDRAGONS_KEY, endpoint: "ENDPOINT" });
 ```
+
+**A Worker that is pasted into Cloudflare's dashboard** cannot install packages. Add the file `dist/mindthedragons.js` from the package next to your Worker's own file, and import from `"./mindthedragons.js"` instead.
 
 Use one form for a server, never two. Wrapping the request handler and also giving the same server to `track` records every call twice.
 
@@ -149,7 +150,7 @@ So that a server that has just started knows which switches are on, the Hatchlin
 For a server the one line does not cover, your code tells a recorder about each tool call:
 
 ```js
-import { createRecorder } from "./mindthedragons.js";
+import { createRecorder } from "mindthedragons";
 
 const recorder = createRecorder({ key: process.env.MINDTHEDRAGONS_KEY, endpoint: "ENDPOINT", tools });
 
