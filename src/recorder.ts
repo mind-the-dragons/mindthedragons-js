@@ -246,8 +246,18 @@ export interface Recorder {
   setTools(tools: ToolDefinition[]): void;
   /** Adds one call to the list in memory. Fast, and never throws. */
   record(call: CallFacts): void;
-  /** Sends what is in the list. Call it after the response has gone out. Never throws. */
-  flush(): Promise<void>;
+  /**
+   * Sends what is in the list, and is done when that has been sent or given up on. Call it after
+   * the response has gone out. Never throws. One batch goes out at a time: while one is under way
+   * the rest waits in the list, so a service that does not answer never piles up open requests.
+   * With "atOnce" it does not wait for its turn, for a place that is about to stop.
+   */
+  flush(atOnce?: boolean): Promise<void>;
+  /**
+   * For a second server that is given to the one line with the same key: what either one says is
+   * never sent is never sent for both, from now on. Nothing is ever allowed again here.
+   */
+  restrict(never: { neverSendValues?: unknown; neverSendRealIds?: unknown; neverSendAddress?: unknown }): void;
   /**
    * Whether the list of tools may go out with the added input right now: the customer has the
    * "intent" setting on in the app, as this copy of the server last knew it, from the ingest
@@ -311,8 +321,13 @@ const FORMAT_VERSION = 1;
  * recorder.ts or track.ts.
  */
 export const SDK = "hatchling-js";
-export const SDK_VERSION = "0.18.0";
+export const SDK_VERSION = "0.18.1";
 const MAX_QUEUE = 1000;
+/** While a batch is under way, how soon the next one looks whether it can go: at first, and at most. */
+const TURN_FIRST_MS = 5;
+const TURN_MOST_MS = 250;
+/** A batch that has shown no life for this long after one try's time ran out is no longer waited for: its platform may have stopped it. */
+const TURN_SLACK_MS = 5000;
 const MAX_BATCH = 200;
 /** While the service has paused a server, how often it is asked whether that has changed. */
 const PAUSE_ASK_EVERY_MS = 60 * 60 * 1000;
@@ -460,6 +475,25 @@ export function privateName(name: string): boolean {
 // ever meet " ". The same list is in the Go filter.
 const SPACE_LIKE = /[\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000\ufeff]+/g;
 const FULL_WIDTH = /[\uff01-\uff5e]/g;
+/** Characters nobody sees. */
+const UNSEEN = /[\u00ad\u200b\u2060\ufeff]/g;
+const ARABIC_DIGIT = /[\u0660-\u0669\u06f0-\u06f9]/g;
+/** The other hyphens and dashes. They are read as the ordinary hyphen. */
+const HYPHEN_LIKE = /[\u2010-\u2015\u2212]/g;
+
+/**
+ * Writes a text the way the patterns expect it, so that a number or an address cannot pass
+ * because of the characters it is written with: full-width letters, signs and digits and Arabic
+ * digits become the ordinary ones, every hyphen and dash becomes "-", and characters that nobody
+ * sees are left out.
+ */
+function plainCharacters(text: string): string {
+  return text
+    .replace(UNSEEN, "")
+    .replace(FULL_WIDTH, (wide) => String.fromCharCode(wide.charCodeAt(0) - 0xfee0))
+    .replace(ARABIC_DIGIT, (digit) => String(digit.charCodeAt(0) & 0xf))
+    .replace(HYPHEN_LIKE, "-");
+}
 
 // A name and password inside an address: "postgres://admin:hunter2@db".
 const ADDRESS_WITH_PASSWORD = /[a-z][a-z0-9+.-]*:\/\/[^ /@:]+:[^ /@]+@/iu;
@@ -590,11 +624,7 @@ export function safeValue(name: string, value: unknown): string | undefined {
   try {
     if (privateName(name)) return undefined;
     if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") return undefined;
-    let text = Array.from(String(value).slice(0, 2 * MAX_LOOKED_AT))
-      .slice(0, MAX_LOOKED_AT)
-      .join("")
-      // Full-width letters and digits are read as the ordinary ones.
-      .replace(FULL_WIDTH, (wide) => String.fromCharCode(wide.charCodeAt(0) - 0xfee0))
+    let text = plainCharacters(Array.from(String(value).slice(0, 2 * MAX_LOOKED_AT)).slice(0, MAX_LOOKED_AT).join(""))
       .replace(SPACE_LIKE, " ")
       .trim();
     if (text === "") return undefined;
@@ -611,7 +641,7 @@ export function safeValue(name: string, value: unknown): string | undefined {
     text = text
       .replace(SIGN_IN_HEADER, (found: string, scheme: string, word: string) => (ordinaryAfter(scheme, word) ? found : found.slice(0, found.length - word.length) + LEFT_OUT))
       .replace(GIVEN_SECRET, `$1=${LEFT_OUT}`);
-    text = text.replace(EMAIL, "[email]").replace(SOCIAL_SECURITY_NUMBER, "[number]");
+    text = text.replace(BANK_ACCOUNT, "[number]").replace(EMAIL, "[email]").replace(SOCIAL_SECURITY_NUMBER, "[number]");
     text = text.replace(LONG_NUMBER, (found: string, offset: number, whole: string) => {
       // Part of a longer word, such as an id: leave it. A date or a network address: leave it.
       if (isWordPart(whole[offset - 1]) || isWordPart(whole[offset + found.length])) return found;
@@ -663,10 +693,7 @@ function hasDigitAndLength(word: string): boolean {
 export function safeReason(reason: unknown): string | undefined {
   try {
     if (typeof reason !== "string") return undefined;
-    const text = Array.from(reason.slice(0, 2 * MAX_LOOKED_AT))
-      .slice(0, MAX_LOOKED_AT)
-      .join("")
-      .replace(FULL_WIDTH, (wide) => String.fromCharCode(wide.charCodeAt(0) - 0xfee0))
+    const text = plainCharacters(Array.from(reason.slice(0, 2 * MAX_LOOKED_AT)).slice(0, MAX_LOOKED_AT).join(""))
       .replace(DIRECTION_MARKS, "")
       .replace(SPACE_LIKE, " ")
       .trim();
@@ -686,8 +713,6 @@ const MAX_MODEL_NAME = 64;
 const MAX_MODEL_WORDS = 4;
 /** What the name of a model is made of: letters, digits, spaces and a few signs. No "@", so never an email address. */
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._:\/()-]*$/u;
-/** The other hyphens and dashes. They are read as the ordinary hyphen. */
-const HYPHEN_LIKE = /[‐-―−]/g;
 /** A date as model versions are written: "20250929" or "2024-08-06". Only a real month and day, in this century. */
 const MODEL_DATE = /\b20\d{2}-?(0[1-9]|1[0-2])-?(0[1-9]|[12]\d|3[01])\b/u;
 /** What may stand between two groups of digits of one number. */
@@ -1150,8 +1175,9 @@ export function createRecorder(options: RecorderOptions): Recorder {
   let reachedAt: string | undefined;
   // Anything but a plain "no" rules values out, so a setting read from the environment as the
   // text "true" or "1" works as meant.
-  const noValues = Boolean(options.neverSendValues);
-  const noRealIds = Boolean(options.neverSendRealIds);
+  let noValues = Boolean(options.neverSendValues);
+  let noRealIds = Boolean(options.neverSendRealIds);
+  let noAddress = Boolean(options.neverSendAddress);
   // The IDs the customer turned on in the app, by name: for these the ID itself is sent as well.
   let realIds = new Set<string>();
   // IDs are scrambled with a secret that is on this server: the customer's own, or the server's key.
@@ -1199,6 +1225,13 @@ export function createRecorder(options: RecorderOptions): Recorder {
   let tools = new Map<string, KnownTool>();
   let queue: Queued[] = [];
   let droppedCount = 0;
+  // One batch goes out at a time. Each is numbered. "underWay" says that one is on its way, and
+  // "aliveAt" when it last did something. Only plain values are shared: on some platforms a
+  // request may not wait for the work of another one.
+  let batches = 0;
+  let underWay: object | undefined;
+  let aliveAt = -Infinity;
+  let inLine = 0;
   // The service can say that the server's plan takes no more records until a moment, for
   // example the start of next month. Until then nothing is sent. The customer's tools are not
   // touched. Once an hour the service is asked whether that has changed.
@@ -1228,7 +1261,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
 
   function record(call: CallFacts) {
     try {
-      if (call.serverAddress && !options.neverSendAddress) reachedAt = publicAddress(call.serverAddress) ?? reachedAt;
+      if (call.serverAddress && !noAddress) reachedAt = publicAddress(call.serverAddress) ?? reachedAt;
       if (queue.length >= MAX_QUEUE) {
         droppedCount++;
         return;
@@ -1340,7 +1373,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
    */
   function valuesOf(item: Queued): SentValue[] {
     const out: SentValue[] = [];
-    if (!item.given || !settingsAreFresh()) return out;
+    if (noValues || !item.given || !settingsAreFresh()) return out;
     const modes = turnedOn[item.facts.tool];
     if (!modes) return out;
     for (const [name, raw] of Object.entries(item.given)) {
@@ -1737,6 +1770,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
    * the platform does with the request. It never throws, and it notes when it got no usable answer.
    */
   async function ask(within: number): Promise<void> {
+    aliveAt = performance.now();
     const before = turnedOnAt;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1788,6 +1822,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
   async function postOnce(records: unknown[]): Promise<boolean> {
     const body = JSON.stringify({ records });
     for (let attempt = 0; attempt < 2; attempt++) {
+      aliveAt = performance.now();
       try {
         const response = await send(address, {
           method: "POST",
@@ -1848,7 +1883,50 @@ export function createRecorder(options: RecorderOptions): Recorder {
     return records.length === 0 || (await postOnce(records));
   }
 
-  async function flush(): Promise<void> {
+  /** Whether a batch is on its way. One that has shown no life for too long does not count. */
+  function busy(): boolean {
+    return underWay !== undefined && performance.now() - aliveAt <= timeoutMs + TURN_SLACK_MS;
+  }
+
+  /**
+   * Waits until no batch is on its way. False when another one took along what waits now, and that
+   * is done. It looks again after a while of its own, and never waits for another request's work.
+   */
+  async function turn(): Promise<boolean> {
+    const mine = batches + 1;
+    for (let wait = TURN_FIRST_MS; busy(); wait = Math.min(2 * wait, TURN_MOST_MS)) {
+      await new Promise<void>((resolve) => setTimeout(resolve, wait));
+      if (batches > mine) return false;
+    }
+    return batches < mine;
+  }
+
+  async function flush(atOnce = false): Promise<void> {
+    if (queue.length === 0 && reports.length === 0) return;
+    if (atOnce !== true && busy()) {
+      // As many wait as the list is long. What the list has room for is sent by one of them.
+      if (inLine >= MAX_QUEUE) return;
+      inLine++;
+      try {
+        if (!(await turn())) return;
+      } finally {
+        inLine--;
+      }
+    }
+    const own = {};
+    batches++;
+    underWay = own;
+    aliveAt = performance.now();
+    try {
+      await sendList();
+    } catch {
+      // Nothing depends on it.
+    } finally {
+      if (underWay === own) underWay = undefined;
+    }
+  }
+
+  async function sendList(): Promise<void> {
     const batch = queue;
     queue = [];
     const told = reports;
@@ -1874,14 +1952,14 @@ export function createRecorder(options: RecorderOptions): Recorder {
         askedAt = now();
         await ask(Math.min(timeoutMs, ASK_BEFORE_SENDING_MS));
       }
-      const withIntent = intentOn && settingsAreFresh();
+      const withIntent = intentOn && !noValues && settingsAreFresh();
       // The same for the name of the agent's model and the "model name" setting.
-      const withModel = modelOn && settingsAreFresh();
+      const withModel = modelOn && !noValues && settingsAreFresh();
       // The same for the agent's answer to the like question.
-      const withLike = likeOn && settingsAreFresh();
+      const withLike = likeOn && !noValues && settingsAreFresh();
       // The message of a call that did not work goes out only when the service said moments ago
       // that the customer has "error messages" turned on.
-      const withErrors = errorsOn && settingsAreFresh();
+      const withErrors = errorsOn && !noValues && settingsAreFresh();
       const outgoing: Outgoing[] = [];
       for (const item of batch) {
         // The definition of each tool goes along with every request that has a record about it.
@@ -1943,7 +2021,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
       }
       // What agents reported through an added tool, when the service said moments ago that the
       // customer has the setting for that kind of report turned on. Otherwise it is thrown away here.
-      if (settingsAreFresh()) {
+      if (settingsAreFresh() && !noValues) {
         for (const one of told) {
           if (one.kind === "missing" ? !missingOn : !feedbackOn) continue;
           await scrambleIds(one);
@@ -1999,6 +2077,13 @@ export function createRecorder(options: RecorderOptions): Recorder {
     }
   }
 
+  function restrict(never: { neverSendValues?: unknown; neverSendRealIds?: unknown; neverSendAddress?: unknown }): void {
+    noValues ||= Boolean(never.neverSendValues);
+    noRealIds ||= Boolean(never.neverSendRealIds);
+    noAddress ||= Boolean(never.neverSendAddress);
+    if (noAddress) reachedAt = undefined;
+  }
+
   setTools(options.tools ?? []);
-  return { setTools, record, flush, intentListed, modelListed, likeListed, missingListed, missingKnownOff, feedbackListed, feedbackKnownOff, report, refresh, recall, recallWithin, recalling: isRecalling, dropped: () => droppedCount, paused: () => Date.now() < pausedUntil };
+  return { setTools, record, flush, restrict, intentListed, modelListed, likeListed, missingListed, missingKnownOff, feedbackListed, feedbackKnownOff, report, refresh, recall, recallWithin, recalling: isRecalling, dropped: () => droppedCount, paused: () => Date.now() < pausedUntil };
 }

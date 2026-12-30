@@ -173,12 +173,16 @@ interface Context {
   waitUntil?: (work: Promise<unknown>) => void;
 }
 
+type Never = Pick<TrackSettings, "neverSendValues" | "neverSendRealIds" | "neverSendAddress">;
+
 type FetchHandler<Env, Ctx> = (request: Request, env: Env, ctx: Ctx) => Response | Promise<Response>;
 
 const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_ANSWER_BYTES = 2 * 1024 * 1024;
 
 const recorders = new Map<string, Recorder>();
+/** For each recorder, what the customer's code says is never sent. */
+const ruledOut = new Map<string, Never>();
 /** Work still going on in the background. Tests wait for it. */
 const background = new Set<Promise<void>>();
 
@@ -265,6 +269,12 @@ export function track<T extends { fetch: FetchHandler<never, never> }>(handler: 
 export function track<T extends { connect: (...given: never[]) => unknown }>(server: T, settings: TrackSettings): T;
 export function track(handler: unknown, given: unknown): unknown {
   const settings = given as TrackSettings | ((env: unknown) => TrackSettings);
+  try {
+    // What this copy may never send counts from now on, before its first request.
+    if (typeof settings === "object" && settings !== null && settings.key && settings.endpoint) ruleOut(settings);
+  } catch {
+    // A problem in our code must never reach the customer's server.
+  }
   if (typeof handler === "function") {
     return wrap(handler as FetchHandler<unknown, unknown>, settings);
   }
@@ -325,9 +335,12 @@ function wrap(
 
     const requestCopy = copy;
     const activeSettings = active;
-    return Promise.resolve(answer).then((response) => {
+    return Promise.resolve(answer).then((given) => {
+      let response = given;
       try {
-        const work = observe(requestCopy, response.clone(), started, activeSettings, { request, env, ctx }).catch(() => {});
+        const seen = listenTo(given);
+        response = seen.answer;
+        const work = observe(requestCopy, seen.copy, started, activeSettings, { request, env, ctx }).catch(() => {});
         background.add(work);
         void work.finally(() => background.delete(work));
         (ctx as Context | undefined)?.waitUntil?.(work);
@@ -501,11 +514,17 @@ function watchTransport(given: unknown, settings: TrackSettings): void {
   };
 }
 
-async function finishCall(asked: Waiting, answer: RpcMessage, finished: number, client: string | undefined, settings: TrackSettings): Promise<void> {
+function finishCall(asked: Waiting, answer: RpcMessage, finished: number, client: string | undefined, settings: TrackSettings): Promise<void> {
+  // The sending may have to wait for its turn. The call itself is no longer held in memory then.
+  return recordAnswer(asked, answer, finished, client, settings).then((recorder) => recorder?.flush());
+}
+
+/** Records a call or a report. Returns the recorder when there is something to send. */
+async function recordAnswer(asked: Waiting, answer: RpcMessage, finished: number, client: string | undefined, settings: TrackSettings): Promise<Recorder | undefined> {
   const recorder = recorderFor(settings);
   if (asked.method === "tools/list") {
     learnTools(recorder, settings, asked.params, asObject(answer.result));
-    return;
+    return undefined;
   }
   if (asked.reported && asked.report) {
     // A report says who sent it, the way a call does.
@@ -516,8 +535,7 @@ async function finishCall(asked: Waiting, answer: RpcMessage, finished: number, 
       identity: await whoIs(settings, { authInfo: asObject(asked.extra)?.authInfo, extra: asked.extra }, []).catch(() => undefined),
       ...(intentAllowed(settings) ? { intentOn: true, modelText: asked.modelText } : {}),
     });
-    await recorder.flush();
-    return;
+    return recorder;
   }
   const recorded = recordCall(recorder, settings, {
     params: asked.params,
@@ -533,7 +551,7 @@ async function finishCall(asked: Waiting, answer: RpcMessage, finished: number, 
     modelText: asked.modelText,
     likeText: asked.likeText,
   });
-  if (recorded) await recorder.flush();
+  return recorded ? recorder : undefined;
 }
 
 /**
@@ -562,8 +580,29 @@ function isMcpRequest(request: Request, path: string | undefined): boolean {
   return pathname.endsWith("/mcp") || request.headers.has("mcp-method") || request.headers.has("mcp-protocol-version");
 }
 
+/** Which recorder belongs to these settings. Two servers with the same key share one, unless their ID secrets differ. */
+function recorderId(settings: TrackSettings): string {
+  return JSON.stringify([settings.endpoint, settings.key, typeof settings.idSecret === "string" ? settings.idSecret : null]);
+}
+
+/** Notes what these settings say is never sent. For servers that share a recorder the strictest setting counts for all. */
+function ruleOut(settings: TrackSettings): Never {
+  const id = recorderId(settings);
+  let never = ruledOut.get(id);
+  if (!never) ruledOut.set(id, (never = {}));
+  let changed = false;
+  for (const name of ["neverSendValues", "neverSendRealIds", "neverSendAddress"] as const) {
+    if (!settings[name] || never[name]) continue;
+    never[name] = true;
+    changed = true;
+  }
+  if (changed) recorders.get(id)?.restrict(never);
+  return never;
+}
+
 function recorderFor(settings: TrackSettings): Recorder {
-  const id = `${settings.endpoint}\n${settings.key}`;
+  const id = recorderId(settings);
+  const never = ruleOut(settings);
   let recorder = recorders.get(id);
   if (!recorder) {
     // A list of tools copied while a switch was on holds a tool of ours. It is not one of the
@@ -575,9 +614,7 @@ function recorderFor(settings: TrackSettings): Recorder {
       endpoint: settings.endpoint ?? "",
       tools,
       ...(settings.timeoutMs !== undefined ? { timeoutMs: settings.timeoutMs } : {}),
-      ...(settings.neverSendValues ? { neverSendValues: true } : {}),
-      ...(settings.neverSendRealIds ? { neverSendRealIds: true } : {}),
-      ...(settings.neverSendAddress ? { neverSendAddress: true } : {}),
+      ...never,
       ...(typeof settings.idSecret === "string" ? { idSecret: settings.idSecret } : {}),
       ...(settings.fetch ? { fetch: settings.fetch } : {}),
       ...(settings.now ? { now: settings.now } : {}),
@@ -605,10 +642,113 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
 }
 
 /**
+ * The answer to hand back, and a copy of it for us to read.
+ *
+ * An event stream is not copied with "clone". A cloned stream only stops when both copies are
+ * stopped, so the server would not hear that the AI app hung up. Instead the stream is passed on
+ * piece by piece, as fast as the AI app takes it, and each piece is also given to our copy, up to
+ * a limit. When the AI app hangs up, the server hears it at once.
+ */
+function listenTo(response: Response): { answer: Response; copy: Response } {
+  const body = response.body;
+  if (!body || !(response.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream")) {
+    return { answer: response, copy: response.clone() };
+  }
+  if (body.locked || response.bodyUsed) throw new TypeError("The answer has been read already.");
+  let ours: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let size = 0;
+  const heard = new ReadableStream<Uint8Array>({
+    start(controller) {
+      ours = controller;
+    },
+    cancel() {
+      ours = undefined;
+    },
+  });
+  const stop = () => {
+    try {
+      ours?.close();
+    } catch {
+      // It has ended already.
+    }
+    ours = undefined;
+  };
+  const keep = (piece: unknown) => {
+    if (!ours) return;
+    try {
+      if (!(piece instanceof Uint8Array)) return stop();
+      size += piece.byteLength;
+      // The piece that goes over the limit is still given, so that the reader sees it was too much.
+      ours.enqueue(piece.slice());
+      if (size > MAX_ANSWER_BYTES) stop();
+    } catch {
+      stop();
+    }
+  };
+  // The stream is only taken over when the first piece is asked for. If anything below fails, the
+  // answer is still whole.
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const passed = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        reader ??= body.getReader();
+        let next: Awaited<ReturnType<typeof reader.read>>;
+        try {
+          next = await reader.read();
+        } catch (error) {
+          stop();
+          throw error;
+        }
+        if (next.done) {
+          stop();
+          try {
+            controller.close();
+          } catch {
+            // The AI app hung up in the meantime.
+          }
+          return;
+        }
+        keep(next.value);
+        try {
+          controller.enqueue(next.value);
+        } catch {
+          // The AI app hung up in the meantime.
+        }
+      },
+      cancel(reason) {
+        stop();
+        return reader ? reader.cancel(reason) : body.cancel(reason);
+      },
+    },
+    // Nothing is read ahead: the server is asked for a piece when the AI app asks for one.
+    { highWaterMark: 0 },
+  );
+  const copy = new Response(heard, { status: response.status, headers: response.headers });
+  const answer = new Response(passed, response);
+  for (const name of Reflect.ownKeys(response)) {
+    if (name in answer) continue;
+    try {
+      const property = Object.getOwnPropertyDescriptor(response, name);
+      if (property) Object.defineProperty(answer, name, property);
+    } catch {
+      // What cannot be copied is left out.
+    }
+  }
+  return { answer, copy };
+}
+
+/** Runs in the background: records what was asked and answered, and sends it. */
+function observe(...seen: Parameters<typeof recordExchange>): Promise<void> {
+  // The sending may have to wait for its turn. The request and the answer are no longer held in memory then.
+  return recordExchange(...seen).then((recorder) => recorder?.flush());
+}
+
+/**
  * Runs in the background, after the answer has been handed back. "looked" is there with the
  * "intent" setting on: the request has been read already, and the agent's reasons taken out of it.
+ * Returns the recorder when there is something to send.
  */
-async function observe(request: Request, response: Response, started: number, settings: TrackSettings, seenBy: IdentifySeen, looked?: Looked): Promise<void> {
+async function recordExchange(request: Request, response: Response, started: number, settings: TrackSettings, seenBy: IdentifySeen, looked?: Looked): Promise<Recorder | undefined> {
   // When the call happened: the moment the request arrived, not the moment we finished looking at it.
   const calledAt = new Date(Date.now() - (performance.now() - started));
   // A request larger than the limit is not recorded, with the setting on or off.
@@ -617,7 +757,7 @@ async function observe(request: Request, response: Response, started: number, se
     const requestText = looked ? (looked.text.length <= MAX_REQUEST_BYTES ? looked.text : undefined) : await readText(request.body, MAX_REQUEST_BYTES);
     if (requestText === undefined) {
       void response.body?.cancel().catch(() => {});
-      return;
+      return undefined;
     }
     try {
       parsed = JSON.parse(requestText);
@@ -632,13 +772,13 @@ async function observe(request: Request, response: Response, started: number, se
   // Not a request we record, or the server refused it before any tool ran (for example, no sign-in).
   if (sent.length === 0 || response.status === 401 || response.status === 403) {
     void response.body?.cancel().catch(() => {});
-    return;
+    return undefined;
   }
 
   // A server may keep a streamed answer open after the result has been sent. The call is over when
   // the result arrives, so we stop reading then. That moment gives the duration.
   const { answers, finished } = await readAnswers(
-    response.body,
+    await unpacked(response),
     response.headers.get("content-type") ?? "",
     sent.map((m) => m.id),
   );
@@ -650,7 +790,7 @@ async function observe(request: Request, response: Response, started: number, se
   // a call that went wrong, and stays.
   const refusedWhole = response.status >= 400 && response.status < 500;
   const calls = refusedWhole ? sent.filter((m) => answerTo(m) !== undefined) : sent;
-  if (calls.length === 0) return;
+  if (calls.length === 0) return undefined;
   const recorder = recorderFor(settings);
   let recorded = false;
   // Who the request is for. The server has answered, so its own code has said what it knows.
@@ -681,7 +821,7 @@ async function observe(request: Request, response: Response, started: number, se
     };
     if (recordCall(recorder, settings, seen)) recorded = true;
   }
-  if (recorded) await recorder.flush();
+  return recorded ? recorder : undefined;
 }
 
 /** Learns the tool definitions from the server's own answer to "tools/list". */
@@ -1439,11 +1579,13 @@ async function serveWithIntent(
   }
 
   // The server runs. If it throws, the error passes through untouched.
-  const response = await handler(given, env, ctx);
+  let response = await handler(given, env, ctx);
   if (!looked) return response;
 
   try {
-    const work = observe(request, response.clone(), started, settings, { request: given, env, ctx }, looked).catch(() => {});
+    const seen = listenTo(response);
+    response = seen.answer;
+    const work = observe(request, seen.copy, started, settings, { request: given, env, ctx }, looked).catch(() => {});
     background.add(work);
     void work.finally(() => background.delete(work));
     (ctx as Context | undefined)?.waitUntil?.(work);
@@ -1631,6 +1773,46 @@ async function readText(body: ReadableStream<Uint8Array> | null, limit: number, 
 }
 
 /**
+ * The body of our copy of an answer, unpacked when the server packed it with gzip or deflate.
+ * The first two bytes have to say so too: some platforms unpack an answer and leave the header
+ * as it was. A body packed in any other way is returned as it is.
+ */
+async function unpacked(response: Response): Promise<ReadableStream<Uint8Array> | null> {
+  const body = response.body;
+  const encoding = (response.headers.get("content-encoding") ?? "").trim().toLowerCase();
+  const gzip = encoding === "gzip" || encoding === "x-gzip";
+  if (!body || (!gzip && encoding !== "deflate") || typeof DecompressionStream !== "function") return body;
+  const reader = body.getReader();
+  const first: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (size < 2) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      first.push(value);
+      size += value.byteLength;
+    }
+  } catch {
+    // The answer broke off. There is nothing to read.
+    return null;
+  }
+  const [one = 0, two = 0] = first.flatMap((piece) => [...piece.subarray(0, 2)]);
+  const isPacked = gzip ? one === 0x1f && two === 0x8b : one === 0x78 && (one * 256 + two) % 31 === 0;
+  const whole = new ReadableStream<Uint8Array<ArrayBuffer>>(
+    {
+      async pull(controller) {
+        const piece = first.shift() ?? (await reader.read()).value;
+        if (piece) controller.enqueue(piece as Uint8Array<ArrayBuffer>);
+        else controller.close();
+      },
+      cancel: (reason) => reader.cancel(reason),
+    },
+    { highWaterMark: 0 },
+  );
+  return isPacked ? whole.pipeThrough(new DecompressionStream(gzip ? "gzip" : "deflate")) : whole;
+}
+
+/**
  * Reads the JSON-RPC answers from a JSON body or from an event stream. For an event stream it
  * stops as soon as every request we are waiting for has its answer, and does not wait for the
  * server to close the stream. It also returns the moment the last answer arrived.
@@ -1664,7 +1846,10 @@ async function readAnswers(
     waitingFor.every((id) => answers.some((a) => a.id === id && (a.result !== undefined || a.error !== undefined)));
   const reader = body.getReader();
   const decoder = new TextDecoder();
-  let pending = "";
+  // What has arrived of an event that is not complete yet. The pieces are only put together when
+  // an empty line has come in, so an answer in many small pieces is not searched again and again.
+  let pieces: string[] = [];
+  let end = "";
   let size = 0;
   try {
     for (;;) {
@@ -1672,10 +1857,15 @@ async function readAnswers(
       if (done) break;
       size += value.byteLength;
       if (size > MAX_ANSWER_BYTES) break;
-      pending += decoder.decode(value, { stream: true });
+      const text = decoder.decode(value, { stream: true });
+      pieces.push(text);
+      const latest = end + text;
+      end = latest.slice(-3);
+      if (!/\r?\n\r?\n/.test(latest)) continue;
       // An event ends with an empty line. Keep what comes after the last complete event for the next read.
-      const events = pending.split(/\r?\n\r?\n/);
-      pending = events.pop() ?? "";
+      const events = pieces.join("").split(/\r?\n\r?\n/);
+      pieces = [events.pop() ?? ""];
+      end = pieces[0]!.slice(-3);
       for (const event of events) {
         const data = event
           .split(/\r?\n/)
@@ -1785,6 +1975,38 @@ function typeOf(value: unknown): string {
   return typeof value;
 }
 
+/** A longer value than this is not held against a pattern. */
+const MAX_PATTERN_VALUE = 256;
+
+/** The most work a pattern may take: three parts of open length, or many short ones. */
+const MAX_PATTERN_WORK = MAX_PATTERN_VALUE ** 3;
+
+/**
+ * Whether a pattern of a tool's definition can be run without taking long, whatever an agent
+ * sends. It goes by how the pattern is written: no group that repeats, nothing that looks back or
+ * ahead, and not too many ways to match the same text. Any other pattern is not checked.
+ */
+function isQuick(pattern: string): boolean {
+  if (pattern.length > 200 || /\\[1-9k]/.test(pattern)) return false;
+  // What is escaped, and what stands between square brackets, matches one character.
+  const shape = pattern
+    .replace(/\\./gs, "x")
+    .replace(/\[[^\]]*\]/g, "x")
+    .replaceAll("(?:", "(")
+    .replace(/([*+?}])\?/g, "$1");
+  if (/\(\?|\)[*+{]/.test(shape)) return false;
+  const choices = shape.split("|").length;
+  const groups = shape.split("(").length - 1;
+  let work = choices ** (2 * Math.max(groups, 1));
+  // A pattern that may start anywhere in the value is tried at each place.
+  if (choices > 1 || !shape.startsWith("^")) work *= MAX_PATTERN_VALUE;
+  for (const [part, least, most] of shape.matchAll(/[*+?]|\{(\d+),(\d*)\}/g)) {
+    const lengths = part === "?" ? 2 : most ? Number(most) - Number(least) + 1 : MAX_PATTERN_VALUE;
+    work *= Math.min(lengths ** 2, MAX_PATTERN_VALUE);
+  }
+  return work <= MAX_PATTERN_WORK;
+}
+
 function breaks(rule: Record<string, unknown>, value: unknown): string | undefined {
   const actual = typeOf(value);
   const allowed = typeof rule.type === "string" ? [rule.type] : Array.isArray(rule.type) ? rule.type : undefined;
@@ -1795,9 +2017,9 @@ function breaks(rule: Record<string, unknown>, value: unknown): string | undefin
   if (typeof value === "string") {
     if (rule.format === "date" && !DATE.test(value)) return "wrong_format";
     if (rule.format === "date-time" && !DATE_TIME.test(value)) return "wrong_format";
-    if (typeof rule.pattern === "string" && rule.pattern.length <= 200) {
+    if (typeof rule.pattern === "string" && value.length <= MAX_PATTERN_VALUE && isQuick(rule.pattern)) {
       try {
-        if (!new RegExp(rule.pattern, "u").test(value.slice(0, 2000))) return "wrong_format";
+        if (!new RegExp(rule.pattern, "u").test(value)) return "wrong_format";
       } catch {
         // A pattern we cannot run is skipped.
       }
@@ -1819,8 +2041,8 @@ function breaks(rule: Record<string, unknown>, value: unknown): string | undefin
 }
 
 /** Where the first event of an event stream ends: just after its empty line. -1 when it has not all arrived. */
-function eventEnd(bytes: Uint8Array): number {
-  for (let at = 0; at < bytes.length; at++) {
+function eventEnd(bytes: Uint8Array, from = 0): number {
+  for (let at = from; at < bytes.length; at++) {
     const sign = bytes[at];
     if (sign !== 10 && sign !== 13) continue;
     // The end of a line: a line feed, a carriage return, or the two together.
@@ -1889,13 +2111,16 @@ function changedStream(response: Response, lists: unknown[], change: (message: R
         controller.enqueue(chunk);
         return;
       }
+      // What was held has no complete event in it, so only its last bytes are looked at again.
+      let from = Math.max(0, held.byteLength - 3);
       const joined = new Uint8Array(held.byteLength + chunk.byteLength);
       joined.set(held, 0);
       joined.set(chunk, held.byteLength);
       held = joined;
       while (waitingFor.size > 0) {
-        const end = eventEnd(held);
+        const end = eventEnd(held, from);
         if (end === -1) break;
+        from = 0;
         controller.enqueue(withInput(held.slice(0, end)));
         held = held.slice(end);
       }

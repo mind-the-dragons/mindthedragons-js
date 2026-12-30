@@ -186,6 +186,8 @@ test("a stream the server keeps open after the result: the call is timed to the 
   const handler = track(keepsOpen, { ...sink.settings, tools: TOOLS });
   const asked = Date.now();
   const response = await handler(rpc("tools/call", { name: "list_sightings", arguments: { start_date: "2026-11-01" } }), undefined, undefined);
+  // The AI app reads the stream as it comes in.
+  const received = response.text();
 
   await new Promise((resolve) => setTimeout(resolve, 250));
   const [call] = sink.calls();
@@ -194,7 +196,7 @@ test("a stream the server keeps open after the result: the call is timed to the 
   assert.ok(Math.abs(Date.parse(String(call.time)) - asked) < 200, "the time of the call is when it was asked");
 
   // The AI app still receives the whole stream, to the end.
-  assert.match(await response.text(), /still here/);
+  assert.match(await received, /still here/);
   await trackingSettled();
 });
 
@@ -801,4 +803,141 @@ test("a wrapped server's own address goes out with its batch, without the query,
   await trackingSettled();
   assert.deepEqual(addresses, ["https://mcp.acme.example.com/"]);
   assert.ok(!bodies.join("").includes("acme"), "the address is not inside a record");
+});
+
+// ---- under load, and answers in other shapes ----
+
+const CALL = { name: "list_sightings", arguments: { start_date: "2026-11-01" } };
+const event = (id: number) => `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "3 sightings" }] } })}\n\n`;
+
+test("when the AI app hangs up on a stream, the server hears it, and no piece is made that nobody asked for", async () => {
+  for (const allowAppSwitches of [false, true]) {
+    let hungUp: unknown;
+    let made = 0;
+    const own = Object.assign(
+      new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              made++;
+              controller.enqueue(new TextEncoder().encode(`: piece ${made}\n\n`));
+            },
+            cancel(reason) {
+              hungUp = reason;
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        { status: 202, statusText: "On its way", headers: { "Content-Type": "text/event-stream", "X-From-Server": "yes" } },
+      ),
+      { note: "the server's own" },
+    );
+    const response = await track(async () => own, { ...ingest().settings, allowAppSwitches })(rpc("tools/call", CALL), undefined, undefined);
+    assert.deepEqual([response.status, response.statusText, response.headers.get("x-from-server"), (response as typeof own).note], [202, "On its way", "yes", "the server's own"]);
+    const reader = response.body!.getReader();
+    assert.equal(new TextDecoder().decode((await reader.read()).value), ": piece 1\n\n");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(made, 1);
+    await reader.cancel("gone");
+    assert.equal(hungUp, "gone");
+    await trackingSettled();
+  }
+});
+
+test("an error in a stream reaches the AI app as it is", async () => {
+  const boom = new Error("the server's own bug");
+  const broken = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.error(boom);
+    },
+  });
+  const response = await track(async () => new Response(broken, { headers: { "Content-Type": "text/event-stream" } }), ingest().settings)(rpc("tools/call", CALL), undefined, undefined);
+  await assert.rejects(response.text(), (error) => error === boom);
+  await trackingSettled();
+});
+
+test("an answer packed with gzip or deflate goes out untouched, and its outcome is recorded", async () => {
+  const pack = async (text: string, how: "gzip" | "deflate") => new Uint8Array(await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream(how))).arrayBuffer());
+  const plain = JSON.stringify({ jsonrpc: "2.0", id: 7, result: { content: [] } });
+  const cases: [string, string, Uint8Array, string][] = [
+    ["gzip", "application/json", await pack(plain, "gzip"), "success"],
+    ["deflate", "application/json", await pack(plain, "deflate"), "success"],
+    ["gzip", "text/event-stream", await pack(event(7), "gzip"), "success"],
+    // Unpacked already, with the header left as it was.
+    ["gzip", "application/json", new TextEncoder().encode(plain), "success"],
+    // Broken off, and packed in a way we do not unpack.
+    ["gzip", "application/json", (await pack(plain, "gzip")).slice(0, 20), "unknown"],
+    ["br", "application/json", new Uint8Array([1, 2, 3, 4]), "unknown"],
+  ];
+  for (const [encoding, type, bytes, outcome] of cases) {
+    const sink = ingest();
+    const handler = track(async () => new Response(bytes.slice(), { headers: { "Content-Type": type, "Content-Encoding": encoding } }), sink.settings);
+    const response = await handler(rpc("tools/call", CALL), undefined, undefined);
+    assert.equal(response.headers.get("content-encoding"), encoding);
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), bytes);
+    await trackingSettled();
+    assert.equal(sink.calls()[0]?.outcome, outcome, `${encoding} ${type}`);
+  }
+});
+
+test("a stream that comes in very small pieces is read without searching it again and again", async () => {
+  const sink = ingest();
+  const bytes = new TextEncoder().encode(`data: ${JSON.stringify({ jsonrpc: "2.0", id: 7, result: { content: [{ type: "text", text: "x".repeat(400_000) }] } })}\r\n\r\n`);
+  let at = 0;
+  const small = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (at >= bytes.length) return controller.close();
+      controller.enqueue(bytes.slice(at, (at += 20)));
+    },
+  });
+  const handler = track(async () => new Response(small, { headers: { "Content-Type": "text/event-stream" } }), sink.settings);
+  const started = performance.now();
+  assert.equal((await (await handler(rpc("tools/call", CALL), undefined, undefined)).text()).length, bytes.length);
+  await trackingSettled();
+  assert.equal(sink.calls()[0]?.outcome, "success");
+  assert.ok(performance.now() - started < 3000, `${performance.now() - started} ms`);
+});
+
+test("a pattern that could take long is not run, and an ordinary one is", () => {
+  const reason = (pattern: string, value: string) => checkArguments({ type: "object", properties: { a: { type: "string", pattern } } }, { a: value })[0]?.reason;
+  const long = "a".repeat(250);
+  const started = performance.now();
+  for (const slow of ["^(a+)+$", "^(a|a)*$", "a*a*a*a*b", `${"a?".repeat(40)}b`, `${"(a|a)".repeat(40)}b`, "^(?=a+)a+a+b", "(a*)\\1b", "[a-z]+[a-z]{1,200}[a-z]{1,200}b", `^${"(a?)?".repeat(12)}b`, `^${"a{0,3}".repeat(20)}b`]) {
+    assert.equal(reason(slow, `${long}!`), undefined, slow);
+  }
+  assert.ok(performance.now() - started < 200);
+  assert.equal(reason("^[a-z]+$", long.repeat(4) + "!"), undefined, "a very long value is not held against a pattern");
+  for (const [plain, good, bad] of [["^[A-Z]{3}-\\d+$", "ABC-12", "abc"], ["^(red|green)$", "red", "blue"], ["^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$", "a@b.example", "a"], ["^https?://", "http://a", "ftp://a"], ["^\\d{4}(-\\d{2})?$", "2026-12", "2026-1"], ["^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$", "10.0.0.1", "10.0.0"], ["^\\+?\\d{1,3}[- ]?\\(?\\d{3}\\)?[- ]?\\d{4}$", "+1 (555) 0100", "x"]] as const) {
+    assert.equal(reason(plain, good), undefined, plain);
+    assert.equal(reason(plain, bad), "wrong_format", plain);
+  }
+});
+
+test("two servers with the same key: what either one never sends is not sent for both, from the moment it is installed", async () => {
+  const sink = ingest(0, { list_sightings: { region: "all" } });
+  const headers: (string | null)[] = [];
+  const settings = {
+    ...sink.settings,
+    tools: TOOLS,
+    fetch: (async (to: string | URL | Request, init?: RequestInit) => {
+      headers.push(new Headers(init?.headers).get("x-mtd-address"));
+      return sink.settings.fetch(to, init);
+    }) as typeof fetch,
+  };
+  const ask = async (handler: (request: Request, env: undefined, ctx: undefined) => Response | Promise<Response>) => {
+    const request = new Request("https://mcp.acme.example.com/mcp", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "list_sightings", arguments: { start_date: "2026-11-01", region: "south" } } }) });
+    await (await handler(request, undefined, undefined)).text();
+    await trackingSettled();
+  };
+  const first = track(server(), settings);
+  await ask(first);
+  await ask(first);
+  assert.ok(sink.bodies.at(-1)!.includes("south"));
+  assert.ok(headers.at(-1));
+
+  track(server(), { ...settings, neverSendValues: true, neverSendAddress: true });
+  await ask(first);
+  assert.equal(sink.calls().length, 3);
+  assert.ok(!sink.bodies.at(-1)!.includes("south"));
+  assert.equal(headers.at(-1), null);
 });

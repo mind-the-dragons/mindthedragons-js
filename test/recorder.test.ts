@@ -459,3 +459,40 @@ test("the server's address goes out once with a batch, never inside a record, an
   assert.equal((await sent({}, "https://user-8f3a9c2e71b04d55a1c0.acme.example.com/mcp"))[0]!.address, null);
   assert.equal((await sent({ neverSendAddress: true }, "https://mcp.acme.example.com/mcp"))[0]!.address, null);
 });
+
+test("one batch goes out at a time, the rest waits in the list, and every flush covers its own record", async () => {
+  const { createRecorder } = await import("../src/recorder.ts");
+  let open = 0;
+  let most = 0;
+  let sent = 0;
+  const recorder = createRecorder({
+    key: "k",
+    endpoint: "https://ingest-in-turn.test",
+    fetch: (async (_to: string | URL | Request, init?: RequestInit) => {
+      if (init?.method !== "POST") return new Response("{}");
+      most = Math.max(most, ++open);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      open--;
+      sent += (JSON.parse(String(init.body)).records as { type: string }[]).filter((one) => one.type === "tool_call").length;
+      return new Response("{}");
+    }) as typeof fetch,
+  });
+  const waits: Promise<void>[] = [];
+  for (let n = 1; n <= 60; n++) {
+    recorder.record({ tool: "list_sightings", outcome: "success" });
+    waits.push(recorder.flush().then(() => assert.ok(sent >= n, `${sent} were sent when flush ${n} was done`)));
+    if (n % 20 === 0) await new Promise((resolve) => setTimeout(resolve, 3));
+  }
+  await Promise.all(waits);
+  assert.equal(sent, 60);
+  assert.equal(most, 1);
+
+  // A place that is about to stop does not wait for its turn.
+  recorder.record({ tool: "list_sightings", outcome: "success" });
+  const slow = recorder.flush();
+  recorder.record({ tool: "list_sightings", outcome: "success" });
+  const last = recorder.flush(true);
+  await Promise.all([slow, last]);
+  assert.equal(most, 2);
+  assert.equal(sent, 62);
+});

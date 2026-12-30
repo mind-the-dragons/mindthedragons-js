@@ -564,13 +564,14 @@ test("on: an error the server throws passes through untouched", async () => {
   await trackingSettled();
 });
 
-test("on: a streamed answer to a call is handed back as the very same object, and the call is recorded with its reason", async () => {
+test("on: a streamed answer to a call is handed back piece by piece as the server sent it, and the call is recorded with its reason", async () => {
   const sink = await heard({ allowAppSwitches: true });
   let made: Response | undefined;
   const inner = server(undefined, true);
   const tracked = track(async (request: Request) => (made = await inner(request)), sink.settings);
   const response = await tracked(rpc("tools/call", CALL), undefined, undefined);
-  assert.equal(response, made);
+  assert.equal(response.status, made!.status);
+  assert.deepEqual([...response.headers], [...made!.headers]);
   assert.ok((await response.text()).includes('ok {\\"start_date\\":\\"2026-11-01\\"}'));
   await trackingSettled();
   assert.deepEqual([sink.calls()[0]?.outcome, sink.calls()[0]?.intent, sink.calls()[0]?.intent_text], ["success", "given", WHY]);
