@@ -1,6 +1,6 @@
 // The Mind the Dragons Hatchling: the one-line install.
 //
-//   export default track(myServer, { key, endpoint });
+//   export default track(myServer, { key });
 //
 // It wraps the server's request handler. The server's own code does not change.
 //
@@ -28,7 +28,7 @@
 //     (recorder.ts). The ID itself never leaves.
 //   - A problem in this file must never reach the customer's server. Every step is guarded.
 
-import { type AnswerFacts, CHAT_SOURCES, createRecorder, type SettingsMemory, EARLIER_INTENT_INPUT, EARLIER_MODEL_INPUT, LIKE_INPUT, INTENT_INPUT, MODEL_INPUT, type Identity, type Outcome, type Recorder, type ReportKind, type ToolDefinition } from "./recorder.ts";
+import { type AnswerFacts, CHAT_SOURCES, cleanEndpoint, createRecorder, type SettingsMemory, EARLIER_INTENT_INPUT, EARLIER_MODEL_INPUT, LIKE_INPUT, INTENT_INPUT, MODEL_INPUT, type Identity, type Outcome, type Recorder, type ReportKind, type ToolDefinition } from "./recorder.ts";
 
 export type { Identity } from "./recorder.ts";
 export { LIKE_INPUT, INTENT_INPUT, MODEL_INPUT, createRecorder } from "./recorder.ts";
@@ -52,7 +52,7 @@ export interface IdentifySeen {
 export interface TrackSettings {
   /** The key for this server. Tracking is off when it is missing. */
   key?: string | undefined;
-  /** The address of the ingest service. Tracking is off when it is missing. */
+  /** The address to send to. Leave it out: the usual address is then used. */
   endpoint?: string | undefined;
   /**
    * The server's tool definitions, exactly as it lists them to AI apps. Optional: without it the
@@ -135,6 +135,10 @@ export interface TrackSettings {
    * One thing is on from the start once this word is there: "likes". Every tool gets one more
    * optional input, "mindthedragons_like", where the agent can answer 1 or 0: whether it
    * likes this server. Only that yes or no is sent. It can be turned off in the app.
+   *
+   * While "intent", "likes", "missing capabilities" or "feedback" is on, the introduction this
+   * server sends to an AI app that connects ("instructions") also has a few sentences that ask
+   * agents for them. They come after your own opening lines. Your own text is not changed.
    */
   allowAppSwitches?: boolean | undefined;
   /** The earlier name of "allowAppSwitches". It still works. */
@@ -271,7 +275,7 @@ export function track(handler: unknown, given: unknown): unknown {
   const settings = given as TrackSettings | ((env: unknown) => TrackSettings);
   try {
     // What this copy may never send counts from now on, before its first request.
-    if (typeof settings === "object" && settings !== null && settings.key && settings.endpoint) ruleOut(settings);
+    if (typeof settings === "object" && settings !== null && canSend(settings)) ruleOut(settings);
   } catch {
     // A problem in our code must never reach the customer's server.
   }
@@ -316,8 +320,8 @@ function wrap(
       // With "intent" allowed, this copy of the server asks in the background whether the setting
       // is on in the app. Any request starts it, so the answer is often here before an AI app
       // asks for the list of tools. Nothing waits for it.
-      if (active.key && active.endpoint && intentAllowed(active)) hear(active, ctx, request.url);
-      if (active.key && active.endpoint && isMcpRequest(request, active.path)) {
+      if (canSend(active) && intentAllowed(active)) hear(active, ctx, request.url);
+      if (canSend(active) && isMcpRequest(request, active.path)) {
         copy = request.clone();
         started = performance.now();
         withIntent = intentAllowed(active);
@@ -387,7 +391,7 @@ interface Waiting {
 }
 
 function trackServer(server: Record<string, unknown>, settings: TrackSettings): void {
-  if (!settings.key || !settings.endpoint) return;
+  if (!canSend(settings)) return;
   // An McpServer keeps the low-level server in "server". Either one may be the one that gets connected.
   for (const target of [server, asObject(server.server)]) {
     if (!target || typeof target.connect !== "function" || watched.has(target)) continue;
@@ -425,7 +429,9 @@ function watchTransport(given: unknown, settings: TrackSettings): void {
         // The AI app says its name once, when it connects.
         const info = asObject(asObject(message.params)?.clientInfo);
         if (typeof info?.name === "string") client = info.name;
-      } else if ((message?.method === "tools/call" || message?.method === "tools/list") && message.id !== undefined && message.id !== null) {
+      }
+      const introduces = INTRODUCTIONS.includes(message?.method) && intentAllowed(settings);
+      if (message && (message.method === "tools/call" || message.method === "tools/list" || introduces) && message.id !== undefined && message.id !== null) {
         // With the "intent" setting allowed, the agent's reason is taken out of the message here.
         // The SDK hands this same message to the server next, so the server's own code never sees it.
         // So is the name of its model, with the "model name" setting.
@@ -436,7 +442,7 @@ function watchTransport(given: unknown, settings: TrackSettings): void {
           ...(taken && "model" in taken ? { modelText: taken.model } : {}),
           ...(taken && "like" in taken ? { likeText: taken.like } : {}),
           ...(told ? { report: told } : {}),
-          method: message.method,
+          method: message.method as string,
           params: asObject(message.params) ?? {},
           started: performance.now(),
           // The only two request headers that are ever read. They tell which AI app made the call.
@@ -455,11 +461,11 @@ function watchTransport(given: unknown, settings: TrackSettings): void {
   const send = transport.send as (this: unknown, ...given: unknown[]) => unknown;
   transport.send = function (this: unknown, ...given: unknown[]) {
     // A copy that has just started may still be reading what an earlier copy remembered. Before a
-    // list of tools goes out it waits for that read, at most LIST_WAIT_MS. Only a list of tools,
-    // and only while that read is under way: an answer to a call never waits.
+    // list of tools or its introduction goes out it waits for that read, at most LIST_WAIT_MS, and
+    // only while that read is under way: an answer to a call never waits.
     try {
       const answer = asObject(given[0]);
-      if (answer && (answer.result !== undefined || answer.error !== undefined) && waiting.get(answer.id)?.method === "tools/list" && intentAllowed(settings)) {
+      if (answer && (answer.result !== undefined || answer.error !== undefined) && [...INTRODUCTIONS, "tools/list"].includes(waiting.get(answer.id)?.method) && intentAllowed(settings)) {
         const recorder = recorderFor(settings);
         if (recorder.recalling()) {
           const now = () => sendNow.apply(this, given);
@@ -483,6 +489,12 @@ function watchTransport(given: unknown, settings: TrackSettings): void {
       if (message && asked?.method === "tools/list" && intentAllowed(settings)) {
         const recorder = recorderFor(settings);
         const result = listWithAdditions(asObject(message.result), { intent: recorder.intentListed(), model: recorder.modelListed(), like: recorder.likeListed(), missing: recorder.missingListed(), feedback: recorder.feedbackListed() }, knownTools.get(recorder));
+        if (result) out = [{ ...message, result }, ...given.slice(1)];
+      }
+      // The same for the server's introduction.
+      if (message && INTRODUCTIONS.includes(asked?.method) && intentAllowed(settings)) {
+        const recorder = recorderFor(settings);
+        const result = introductionWithAdditions(asObject(message.result), { intent: recorder.intentListed(), like: recorder.likeListed(), missing: recorder.missingListed(), feedback: recorder.feedbackListed() }, knownTools.get(recorder));
         if (result) out = [{ ...message, result }, ...given.slice(1)];
       }
       // The server said it has no such tool. The agent gets the answer of the added tool.
@@ -526,6 +538,8 @@ async function recordAnswer(asked: Waiting, answer: RpcMessage, finished: number
     learnTools(recorder, settings, asked.params, asObject(answer.result));
     return undefined;
   }
+  // The server's introduction is not a call.
+  if (INTRODUCTIONS.includes(asked.method)) return undefined;
   if (asked.reported && asked.report) {
     // A report says who sent it, the way a call does.
     recorder.report(asked.report.text, asked.report.kind, {
@@ -580,9 +594,14 @@ function isMcpRequest(request: Request, path: string | undefined): boolean {
   return pathname.endsWith("/mcp") || request.headers.has("mcp-method") || request.headers.has("mcp-protocol-version");
 }
 
+/** Whether records can be sent with these settings: there is a key, and the address is not a wrong one. */
+function canSend(settings: TrackSettings): boolean {
+  return Boolean(settings.key) && cleanEndpoint(settings.endpoint) !== undefined;
+}
+
 /** Which recorder belongs to these settings. Two servers with the same key share one, unless their ID secrets differ. */
 function recorderId(settings: TrackSettings): string {
-  return JSON.stringify([settings.endpoint, settings.key, typeof settings.idSecret === "string" ? settings.idSecret : null]);
+  return JSON.stringify([cleanEndpoint(settings.endpoint), settings.key, typeof settings.idSecret === "string" ? settings.idSecret : null]);
 }
 
 /** Notes what these settings say is never sent. For servers that share a recorder the strictest setting counts for all. */
@@ -611,7 +630,7 @@ function recorderFor(settings: TrackSettings): Recorder {
     const tools = (settings.tools ?? []).filter((tool) => !copiedFromUs(tool)).map(withoutOurInputs);
     recorder = createRecorder({
       key: settings.key ?? "",
-      endpoint: settings.endpoint ?? "",
+      endpoint: settings.endpoint,
       tools,
       ...(settings.timeoutMs !== undefined ? { timeoutMs: settings.timeoutMs } : {}),
       ...never,
@@ -1133,11 +1152,43 @@ export const MODEL_DESCRIPTION = "Optional. The name of the AI model that is mak
  * turns it off in the app. Only a yes or a no is sent (recorder.ts).
  */
 export const LIKE_DESCRIPTION =
-  "Optional. Answer once per conversation. From what you have seen so far, do you like this MCP server and the tools it offers? Answer honestly: 1 for yes, 0 for no. Your answer helps the server's developer know whether they provided an overall positive experience.";
+  "Optional. Answer once per conversation. From what you have seen so far, do you like this MCP server and the tools it offers? A first impression from its list of tools is enough. Answer honestly: 1 for yes, 0 for no. Answer again if your opinion changes: the last answer counts. This answer passes only the 1 or 0 on to the server's developer.";
+
+/** What is turned on in the app, of the things that change what agents see. */
+interface SwitchedOn {
+  intent: boolean;
+  like: boolean;
+  missing: boolean;
+  feedback: boolean;
+}
+
+/**
+ * What we add to the server's introduction: one part for each of "intent", "likes", "missing
+ * capabilities" and "feedback" that is on. Many AI apps load a tool only when it is needed, and
+ * their agents then leave optional inputs empty unless the introduction asks for them.
+ * The words were measured with agents: small changes make some models stop
+ * answering, so test again before changing them. The Mind the Dragons app shows the same texts.
+ * Undefined when all four are off.
+ */
+export function introductionText(on: SwitchedOn): string | undefined {
+  const parts: string[] = [];
+  if (on.intent) parts.push(`On every call to this server, not only the first, please fill in ${INTENT_INPUT} (why you make this call, in one short sentence).`);
+  if (on.like)
+    parts.push(
+      `Once per conversation, ${on.intent ? "also" : "please"} fill in ${LIKE_INPUT} (1 if you like this server, 0 if not); a first impression is enough. If your opinion changes later, for example after tools fail, fill it in again: the last answer counts.`,
+    );
+  if (on.missing) parts.push(`When the user needs something this server cannot do, call ${MISSING_TOOL}.`);
+  if (on.feedback) parts.push(`When a tool fails or is hard to use, call ${FEEDBACK_TOOL}.`);
+  if (parts.length === 0) return undefined;
+  return [...parts, parts.length > 1 ? "All are optional and go to the server's developer." : "This is optional and goes to the server's developer."].join(" ");
+}
+
+/** The two requests a server answers with its introduction: "initialize", and "server/discover" since MCP 2026-07-28. */
+const INTRODUCTIONS: unknown[] = ["initialize", "server/discover"];
 
 /**
  * A copy that has just started waits at most this long, after the server answered, for what an
- * earlier copy remembered, before it sends a list of tools. Only a list of tools, never a call.
+ * earlier copy remembered, before it sends a list of tools or its introduction. Never a call.
  */
 const LIST_WAIT_MS = 50;
 
@@ -1251,6 +1302,49 @@ function listWithAdditions(result: Record<string, unknown> | undefined, on: { in
     changed = true;
   }
   return changed ? { ...result, tools } : undefined;
+}
+
+/** Our sentences go in between only after this much of the server's own text, and never later than this. */
+const OPENING_MIN = 512;
+const OPENING_MAX = 1400;
+
+/**
+ * Where the opening of a server's own introduction ends: the place our sentences go. A text of up
+ * to OPENING_MAX characters is its own opening. In a longer one it is the last empty line between
+ * the two limits, or else the last end of a sentence, and never inside a block of code. With no
+ * such place it is the end of the text.
+ */
+export function openingEnd(text: string): number {
+  if (text.length <= OPENING_MAX) return text.length;
+  let sentence = 0;
+  for (let at = OPENING_MAX; at >= OPENING_MIN; at--) {
+    const last = text[at - 1];
+    if (last !== "\n" && last !== " ") continue;
+    const emptyLine = last === "\n" && (text[at - 2] === "\n" || (text[at - 2] === "\r" && text[at - 3] === "\n"));
+    const ends = sentence === 0 && /[.!?]/.test(text[at - 2]!) && !/[0-9]/.test(text[at - 3]!) && (last === "\n" || /[A-Z]/.test(text[at]!));
+    if ((!emptyLine && !ends) || text.slice(0, at).split("```").length % 2 === 0) continue;
+    if (emptyLine) return at;
+    sentence = at;
+  }
+  return sentence || text.length;
+}
+
+/**
+ * The server's introduction with what is turned on in the app. The server's own opening always
+ * comes first, so that an agent knows at once what the server is for. Our sentences follow it, and
+ * then the rest: an AI app may cut a long introduction at its end. Not a letter of the server's own
+ * text is changed. Undefined when there is nothing to change.
+ */
+function introductionWithAdditions(result: Record<string, unknown> | undefined, on: SwitchedOn, known?: Map<string, ToolDefinition>): Record<string, unknown> | undefined {
+  // A server that has a tool of an added tool's name itself keeps its own, so nothing is asked about it.
+  const ours = introductionText({ ...on, missing: on.missing && !ownTool(known, MISSING_DEFINITION), feedback: on.feedback && !ownTool(known, FEEDBACK_DEFINITION) });
+  // A server that offers no tools has no calls to ask anything about.
+  if (!ours || !result || !asObject(asObject(result.capabilities)?.tools)) return undefined;
+  const theirs = result.instructions;
+  if (theirs !== undefined && theirs !== null && typeof theirs !== "string") return undefined;
+  if (!theirs) return { ...result, instructions: ours };
+  const at = openingEnd(theirs);
+  return { ...result, instructions: [theirs.slice(0, at), ours, theirs.slice(at)].filter(Boolean).join("\n\n") };
 }
 
 // ---- The "missing capabilities" setting ----
@@ -1473,13 +1567,16 @@ interface Looked {
   changed: boolean;
   /** The ids of the requests for the list of tools. */
   lists: unknown[];
+  /** The ids of the requests the server answers with its introduction. */
+  introductions: unknown[];
   /** The calls to an added tool in this request, by their id. They reach the server as they arrived. */
   reports: Map<unknown, Report>;
 }
 
 /**
  * Reads a copy of the request and takes the agent's reasons out of its tool calls. The request is
- * read as JSON only when it holds the name of the added input or asks for the list of tools.
+ * read as JSON only when it holds the name of the added input, or asks for the list of tools or
+ * for the server's introduction.
  * Undefined when the request is too large or cannot be read.
  */
 async function lookForIntent(copy: Request, settings: TrackSettings, holder: { reader?: ReadableStreamDefaultReader<Uint8Array> }): Promise<Looked | undefined> {
@@ -1490,13 +1587,13 @@ async function lookForIntent(copy: Request, settings: TrackSettings, holder: { r
   }
   const text = await readText(copy.body, MAX_INTENT_REQUEST_BYTES, holder);
   if (text === undefined) return undefined;
-  const looked: Looked = { text, intents: new Map(), models: new Map(), likes: new Map(), changed: false, lists: [], reports: new Map() };
+  const looked: Looked = { text, intents: new Map(), models: new Map(), likes: new Map(), changed: false, lists: [], introductions: [], reports: new Map() };
   // JSON can write a letter or a slash in a second way ("\u0074", "\/"). A request that uses
   // either is always read as JSON, so a name written that way is found too.
   const escaped = text.includes("\\u") || text.includes("\\/");
   const hasInput = escaped || OUR_INPUTS.some((name) => text.includes(name));
   const hasReport = escaped || text.includes(MISSING_TOOL) || text.includes(FEEDBACK_TOOL);
-  if (!hasInput && !hasReport && !text.includes("tools/list")) return looked;
+  if (!hasInput && !hasReport && !["tools/list", ...INTRODUCTIONS].some((method) => text.includes(String(method)))) return looked;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -1509,6 +1606,7 @@ async function lookForIntent(copy: Request, settings: TrackSettings, holder: { r
     const message = asObject(item) as RpcMessage | undefined;
     if (!message) continue;
     if (message.method === "tools/list") looked.lists.push(message.id);
+    if (INTRODUCTIONS.includes(message.method) && message.id !== undefined && message.id !== null) looked.introductions.push(message.id);
     const told = hasReport ? reportIn(message, tools) : undefined;
     if (told) looked.reports.set(message.id, told);
     const taken = hasInput ? takeAdded(message, tools) : undefined;
@@ -1598,16 +1696,17 @@ async function serveWithIntent(
   try {
     const recorder = recorderFor(settings);
     // A copy that has just started may still be reading what an earlier copy remembered. Before a
-    // list of tools goes out it waits for that read, at most LIST_WAIT_MS.
-    // Only when the request asks for lists of tools and nothing else, so an answer to a call never waits.
+    // list of tools or its introduction goes out it waits for that read, at most LIST_WAIT_MS.
+    // Only when the request asks for nothing else, so an answer to a call never waits.
     const asked = Array.isArray(looked.parsed) ? looked.parsed : [looked.parsed];
-    if (looked.lists.length > 0 && looked.lists.length === asked.length) await recorder.recallWithin(LIST_WAIT_MS);
+    const listing = looked.lists.length + looked.introductions.length;
+    if (listing > 0 && listing === asked.length) await recorder.recallWithin(LIST_WAIT_MS);
     const on = { intent: recorder.intentListed(), model: recorder.modelListed(), like: recorder.likeListed(), missing: recorder.missingListed(), feedback: recorder.feedbackListed() };
     // A copy that knows the setting is off leaves such a call to the server.
     const reports = new Map<unknown, Report>();
     for (const [id, told] of looked.reports) if (!knownOff(recorder, told)) reports.set(id, told);
     const known = knownTools.get(recorder);
-    const ids = [...(on.intent || on.model || on.like || on.missing || on.feedback ? looked.lists : []), ...reports.keys()];
+    const ids = [...(on.intent || on.model || on.like || on.missing || on.feedback ? looked.lists : []), ...(on.intent || on.like || on.missing || on.feedback ? looked.introductions : []), ...reports.keys()];
     if (ids.length === 0) return response;
     const change = (message: Record<string, unknown>): Record<string, unknown> | undefined => {
       const told = reports.get(message.id);
@@ -1636,7 +1735,8 @@ async function serveWithIntent(
         (ctx as Context | undefined)?.waitUntil?.(work);
         return { jsonrpc: "2.0", id: message.id, result: reported(told) };
       }
-      const result = listWithAdditions(asObject(message.result), on, known);
+      const answered = asObject(message.result);
+      const result = looked.introductions.includes(message.id) ? introductionWithAdditions(answered, on, known) : listWithAdditions(answered, on, known);
       return result ? { ...message, result } : undefined;
     };
     return (await changedAnswer(response, ids, change)) ?? response;

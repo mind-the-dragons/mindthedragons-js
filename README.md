@@ -22,7 +22,7 @@ Read https://mindthedragons.com/setup.md and set up Mind the Dragons on this MCP
 npm install mindthedragons
 ```
 
-Your server's key comes from Mind the Dragons when you add your server. The address to send to (`endpoint`) is the same for every server: `https://ingest.mindthedragons.com`. The `https://` is required. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
+Your server's key comes from Mind the Dragons when you add your server. That is all the Hatchling needs: it knows the address to send to. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
 
 ## The one line
 
@@ -34,7 +34,7 @@ Your server's key comes from Mind the Dragons when you add your server. The addr
 import { track } from "mindthedragons";
 
 const server = new McpServer({ name: "my-server", version: "1.0.0" });
-track(server, { key: process.env.MINDTHEDRAGONS_KEY, endpoint: "https://ingest.mindthedragons.com" });
+track(server, { key: process.env.MINDTHEDRAGONS_KEY });
 ```
 
 **A Cloudflare Worker.** Wrap what the Worker exports. The key is only known when a request arrives, so the settings are a function of `env`.
@@ -42,7 +42,7 @@ track(server, { key: process.env.MINDTHEDRAGONS_KEY, endpoint: "https://ingest.m
 ```js
 import { track } from "mindthedragons";
 
-export default track(myWorker, (env) => ({ key: env.MINDTHEDRAGONS_KEY, endpoint: "https://ingest.mindthedragons.com" }));
+export default track(myWorker, (env) => ({ key: env.MINDTHEDRAGONS_KEY }));
 ```
 
 **Another handler that takes a `Request` and returns a `Response`**, such as Hono. The handler can be a function or an object with a `fetch` method.
@@ -50,7 +50,7 @@ export default track(myWorker, (env) => ({ key: env.MINDTHEDRAGONS_KEY, endpoint
 ```js
 import { track } from "mindthedragons";
 
-export default track(myHandler, { key: process.env.MINDTHEDRAGONS_KEY, endpoint: "https://ingest.mindthedragons.com" });
+export default track(myHandler, { key: process.env.MINDTHEDRAGONS_KEY });
 ```
 
 **A Worker that is pasted into Cloudflare's dashboard** cannot install packages. Add the file `dist/mindthedragons.js` from the package next to your Worker's own file, and import from `"./mindthedragons.js"` instead.
@@ -97,7 +97,6 @@ Optional, and recommended. With it you can see the numbers for one user, one acc
 ```js
 track(server, {
   key: process.env.MINDTHEDRAGONS_KEY,
-  endpoint: "https://ingest.mindthedragons.com",
   identify: ({ authInfo }) => ({ user: authInfo?.extra?.userId, account: authInfo?.extra?.accountId }),
 });
 ```
@@ -120,7 +119,6 @@ Some tools start a job that takes minutes and answer "still working". That answe
 ```js
 track(server, {
   key: process.env.MINDTHEDRAGONS_KEY,
-  endpoint: "https://ingest.mindthedragons.com",
   stillWorking: (answer) => answer.structuredContent?.status === "running",
 });
 ```
@@ -136,10 +134,10 @@ Some things are turned on in the Mind the Dragons app, with no change to your co
 **What agents see.** These add an optional input or a tool to your server, so your code has to allow them first, once, with `allowAppSwitches: true`:
 
 ```js
-track(server, { key: process.env.MINDTHEDRAGONS_KEY, endpoint: "https://ingest.mindthedragons.com", allowAppSwitches: true });
+track(server, { key: process.env.MINDTHEDRAGONS_KEY, allowAppSwitches: true });
 ```
 
-Without that word nothing in the Hatchling ever touches a request or an answer. With it, the Hatchling reads a request before your server runs so that it can take its own input out again, and it reads a list of tools before the list goes out. It never waits on the network. Everything it adds has a name that starts with `mindthedragons_`.
+Without that word nothing in the Hatchling ever touches a request or an answer. With it, the Hatchling reads a request before your server runs so that it can take its own input out again, and it reads a list of tools and your server's introduction before they go out. It never waits on the network. Everything it adds has a name that starts with `mindthedragons_`. While "Likes", "Reasons for calls", "What is missing" or "Feedback" is on, your server's introduction (`instructions`) also has a short text that asks agents for it, after your own opening lines. Your own text is not changed.
 
 A call to an added tool goes to your server first, so your own sign-in still decides who gets an answer. Your server has no such tool and says so, and only then does the agent get the added tool's answer. An answer in which your server refuses the request for another reason goes out as it is.
 
@@ -152,7 +150,7 @@ For a server the one line does not cover, your code tells a recorder about each 
 ```js
 import { createRecorder } from "mindthedragons";
 
-const recorder = createRecorder({ key: process.env.MINDTHEDRAGONS_KEY, endpoint: "https://ingest.mindthedragons.com", tools });
+const recorder = createRecorder({ key: process.env.MINDTHEDRAGONS_KEY, tools });
 
 // after a tool call has answered:
 recorder.record({ tool: "list_sightings", outcome: "invalid_arguments", invalidInputs: [{ name: "start_date", reason: "wrong_format" }] });
@@ -168,7 +166,7 @@ await recorder.flush();
 | Setting | What it does |
 |---|---|
 | `key` | The key for this server. With no key the Hatchling does nothing. |
-| `endpoint` | The address records are sent to: `https://ingest.mindthedragons.com`. With no address the Hatchling does nothing. |
+| `endpoint` | Optional. The address records are sent to. Without it that is `https://ingest.mindthedragons.com`. Records always go out over `https://`, also when the address is given without it or with `http://`. Only a stand-in on the same computer (`localhost`) is reached over `http://`. An address that cannot be used is mentioned once in the server's log, and nothing is sent. |
 | `tools` | Your server's tool definitions, as it lists them. Optional: without it they are read from the server's own answers to `tools/list`. |
 | `path` | Only requests to this path are looked at. Default: paths that end in `/mcp`, and requests that carry MCP headers. |
 | `identify` | Says who a call is for. |

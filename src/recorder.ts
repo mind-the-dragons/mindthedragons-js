@@ -192,11 +192,46 @@ function cleanChat(id: unknown, source: unknown): { id: string; source: string }
   return text !== "" && text.length <= MAX_ID_LENGTH ? { id: text, source } : undefined;
 }
 
+/** Where records go when the customer's code gives no address. It is the same for every server. */
+export const DEFAULT_ENDPOINT = "https://ingest.mindthedragons.com";
+
+/** True once the log was told about an address that cannot be used, so it is said only once. */
+let toldAboutEndpoint = false;
+
+/**
+ * The address to send to, made safe: "https://" is added when it is missing, "http://" becomes
+ * "https://", and nothing given means the usual address. The key goes out with every request, so
+ * it never travels unprotected. Only a stand-in on this same computer may be reached over "http://".
+ *
+ * An address that cannot be used gives undefined: then nothing is sent, and the log says so once.
+ * The log never repeats what was given, because that could be the key, put in the wrong place.
+ */
+export function cleanEndpoint(given: unknown): string | undefined {
+  if (given === undefined || given === null) return DEFAULT_ENDPOINT;
+  const text = typeof given === "string" ? given.trim() : " ";
+  if (text === "") return DEFAULT_ENDPOINT;
+  const parts =
+    text.length <= 500 ? /^(?:(https?):\/\/)?([a-z0-9-]+(?:\.[a-z0-9-]+)*|\[::1\])(:[0-9]{1,5})?(\/[a-z0-9._~%/-]*)?$/i.exec(text) : null;
+  const host = parts?.[2] ?? "";
+  const here = ["localhost", "127.0.0.1", "[::1]"].includes(host.toLowerCase());
+  if (!parts || (!here && !host.includes("."))) {
+    if (!toldAboutEndpoint) {
+      toldAboutEndpoint = true;
+      console.warn(`Mind the Dragons: the "endpoint" setting is not a web address, so nothing is sent. Leave it out, or use ${DEFAULT_ENDPOINT}`);
+    }
+    return undefined;
+  }
+  const plain = parts[1]?.toLowerCase() === "http";
+  // Port 80 is the port of "http://". It means nothing once the address is "https://".
+  const port = plain && !here && parts[3] === ":80" ? "" : (parts[3] ?? "");
+  return `${plain && here ? "http" : "https"}://${host}${port}${(parts[4] ?? "").replace(/\/+$/, "")}`;
+}
+
 export interface RecorderOptions {
   /** The key for one server. It can only send records. */
   key: string;
-  /** The address of the ingest service, for example https://us.ingest.example. */
-  endpoint: string;
+  /** The address to send to. Optional: without it the usual address is used. */
+  endpoint?: string | undefined;
   /** The server's tool definitions, exactly as it lists them to AI apps. */
   tools?: ToolDefinition[];
   /**
@@ -321,7 +356,7 @@ const FORMAT_VERSION = 1;
  * recorder.ts or track.ts.
  */
 export const SDK = "hatchling-js";
-export const SDK_VERSION = "0.18.1";
+export const SDK_VERSION = "0.19.0";
 const MAX_QUEUE = 1000;
 /** While a batch is under way, how soon the next one looks whether it can go: at first, and at most. */
 const TURN_FIRST_MS = 5;
@@ -1168,9 +1203,11 @@ function fileMemory(): SettingsMemory | undefined {
 }
 
 export function createRecorder(options: RecorderOptions): Recorder {
-  const send = options.fetch ?? fetch;
+  const endpoint = cleanEndpoint(options.endpoint);
+  // Without a usable address nothing leaves this server.
+  const send: typeof fetch = endpoint === undefined ? () => Promise.reject(new Error("no usable address")) : (options.fetch ?? fetch);
   const timeoutMs = options.timeoutMs ?? 10_000;
-  const address = `${options.endpoint.replace(/\/+$/, "")}/v1/records`;
+  const address = `${endpoint}/v1/records`;
   // The address this server was last reached at, in its safe form. It goes out with each batch.
   let reachedAt: string | undefined;
   // Anything but a plain "no" rules values out, so a setting read from the environment as the
@@ -1221,7 +1258,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
   // answer. No promise is kept between requests: each question belongs to the request that asked.
   let askedAt = -Infinity;
   let askFailedAt = -Infinity;
-  const settingsAddress = `${options.endpoint.replace(/\/+$/, "")}/v1/settings`;
+  const settingsAddress = `${endpoint}/v1/settings`;
   let tools = new Map<string, KnownTool>();
   let queue: Queued[] = [];
   let droppedCount = 0;
@@ -1609,7 +1646,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
   async function addressFor(request: string): Promise<string> {
     const origin = new URL(request).origin;
     if (!origin.startsWith("http")) throw new Error("not a web address");
-    const bytes = new TextEncoder().encode(`mindthedragons-settings-v1\n${options.endpoint}\n${options.key}`);
+    const bytes = new TextEncoder().encode(`mindthedragons-settings-v1\n${endpoint}\n${options.key}`);
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
     return `${origin}/__mindthedragons/settings/${Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("")}`;
   }
@@ -1775,7 +1812,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const answered = (async () => {
-        const response = await send(settingsAddress, { method: "GET", headers: { Authorization: `Bearer ${options.key}`, "X-MTD-SDK": `${SDK}/${SDK_VERSION}` }, signal: AbortSignal.timeout(within) });
+        const response = await send(settingsAddress, { method: "GET", headers: { Authorization: `Bearer ${options.key}`, "X-MTD-SDK": `${SDK}/${SDK_VERSION}` }, redirect: "manual", signal: AbortSignal.timeout(within) });
         if (response.ok) {
           // The answer is a few lines. One that is large is not used.
           const settings = await readAnswer(response);
@@ -1828,6 +1865,8 @@ export function createRecorder(options: RecorderOptions): Recorder {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${options.key}`, "X-MTD-SDK": `${SDK}/${SDK_VERSION}`, ...(reachedAt ? { "X-MTD-Address": reachedAt } : {}) },
           body,
+          // The key and the records go to the address in use and never follow a redirect to another one.
+          redirect: "manual",
           signal: AbortSignal.timeout(timeoutMs),
         });
         if (response.ok) {
