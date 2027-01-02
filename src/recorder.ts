@@ -356,7 +356,7 @@ const FORMAT_VERSION = 1;
  * recorder.ts or track.ts.
  */
 export const SDK = "hatchling-js";
-export const SDK_VERSION = "0.19.0";
+export const SDK_VERSION = "0.19.1";
 const MAX_QUEUE = 1000;
 /** While a batch is under way, how soon the next one looks whether it can go: at first, and at most. */
 const TURN_FIRST_MS = 5;

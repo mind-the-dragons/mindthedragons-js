@@ -1,6 +1,6 @@
 {
   "name": "mindthedragons",
-  "version": "0.19.0",
+  "version": "0.19.1",
   "description": "The Mind the Dragons Hatchling for JavaScript and TypeScript. It shows the owner of an MCP server how AI apps use its tools.",
   "license": "Apache-2.0",
   "homepage": "https://mindthedragons.com",

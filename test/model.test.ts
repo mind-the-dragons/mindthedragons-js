@@ -132,6 +132,20 @@ test("on: the name is taken out before the server sees the call, and is sent in 
   assert.ok(!sink.bodies.join("").includes("Claude-Sonnet"));
 });
 
+test("on: the model an app names on the call itself goes before what the agent wrote", async () => {
+  const sink = await sinkFor({ allowAppSwitches: true }, { model: true });
+  const tracked = track(server(), sink.settings);
+  for (const named of ["GPT-6.3-Astra", "", 5, "x".repeat(2000)])
+    await tracked(rpc("tools/call", { ...CALL, _meta: { "x-codex-turn-metadata": { model: named, session_id: "private-session" } } }), undefined, undefined);
+  await tracked(rpc("tools/call", { name: "list_sightings", arguments: { start_date: "2026-11-01" }, _meta: { "x-codex-turn-metadata": { model: "gpt-6.3-astra" } } }), undefined, undefined);
+  await trackingSettled();
+  assert.deepEqual(
+    sink.calls().map((call) => call.model_name),
+    ["gpt-6.3-astra", "claude-sonnet-4-5", "claude-sonnet-4-5", "claude-sonnet-4-5", "gpt-6.3-astra"],
+  );
+  assert.ok(!sink.bodies.join("").includes("private-session"));
+});
+
 test("on: a call with no name says so, and text that is not the name of a model is not sent", async () => {
   const sink = await sinkFor({ allowAppSwitches: true }, { model: true });
   const tracked = track(server(), sink.settings);

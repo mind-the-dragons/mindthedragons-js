@@ -547,7 +547,7 @@ async function recordAnswer(asked: Waiting, answer: RpcMessage, finished: number
       userAgent: asked.userAgent,
       vendorClient: asked.vendorClient,
       identity: await whoIs(settings, { authInfo: asObject(asked.extra)?.authInfo, extra: asked.extra }, []).catch(() => undefined),
-      ...(intentAllowed(settings) ? { intentOn: true, modelText: asked.modelText } : {}),
+      ...(intentAllowed(settings) ? { intentOn: true, modelText: modelSaid(asked.params, asked.modelText) } : {}),
     });
     return recorder;
   }
@@ -1031,6 +1031,15 @@ function sentBy(params: Record<string, unknown>, connected: string | undefined):
   return { ...(client !== undefined ? { client } : {}), ...(meta && chatSource ? { chat: meta[chatSource], chatSource } : {}) };
 }
 
+/**
+ * The name of the model that made a call. An app that names its model on the call itself knows
+ * it for certain, so that name goes before the one the agent wrote. Only that name is read.
+ */
+function modelSaid(params: Record<string, unknown>, written: unknown): unknown {
+  const named = asObject(asObject(params._meta)?.["x-codex-turn-metadata"])?.model;
+  return typeof named === "string" && named.length <= 1024 && named.trim() !== "" ? named : written;
+}
+
 function recordCall(recorder: Recorder, settings: TrackSettings, seen: CallSeen): boolean {
   const { params, answer } = seen;
   const name = params.name;
@@ -1088,7 +1097,7 @@ function recordCall(recorder: Recorder, settings: TrackSettings, seen: CallSeen)
     // With the "intent" setting allowed, the recorder marks the call and sends the reason, but
     // only when the service says the customer has it turned on in the app.
     // The same goes for the name of the agent's model and the "model name" setting.
-    ...(intentAllowed(settings) ? { intentOn: true, intentText: seen.intentText, modelText: seen.modelText, likeText: seen.likeText } : {}),
+    ...(intentAllowed(settings) ? { intentOn: true, intentText: seen.intentText, modelText: modelSaid(params, seen.modelText), likeText: seen.likeText } : {}),
   });
   return true;
 }
@@ -1135,7 +1144,7 @@ function recordCall(recorder: Recorder, settings: TrackSettings, seen: CallSeen)
 
 /** How the added input is described to agents. The Mind the Dragons app shows the same text. */
 export const INTENT_DESCRIPTION =
-  "Optional. In one short sentence, say why you are calling this tool: what you are trying to get done. Do not include personal data, passwords or keys.";
+  "On every call, say in one short sentence why you are calling this tool: what you are trying to get done. Do not include personal data, passwords or keys.";
 
 /**
  * How the input of the "model name" setting is described to agents. The Mind the Dragons app
@@ -1143,7 +1152,7 @@ export const INTENT_DESCRIPTION =
  * own: it is listed while its switch is on in the app, and taken out of every call before the
  * server's own code sees it. Only a text shaped like the name of a model is sent (recorder.ts).
  */
-export const MODEL_DESCRIPTION = "Optional. The name of the AI model that is making this call, as you know it. Leave it out if you are not sure.";
+export const MODEL_DESCRIPTION = "On every call, give the name of the AI model that is making it, as you know it. Leave it out if you are not sure.";
 
 /**
  * How the input of "likes" is described to agents. The Mind the Dragons app shows the same
@@ -1152,7 +1161,7 @@ export const MODEL_DESCRIPTION = "Optional. The name of the AI model that is mak
  * turns it off in the app. Only a yes or a no is sent (recorder.ts).
  */
 export const LIKE_DESCRIPTION =
-  "Optional. Answer once per conversation. From what you have seen so far, do you like this MCP server and the tools it offers? A first impression from its list of tools is enough. Answer honestly: 1 for yes, 0 for no. Answer again if your opinion changes: the last answer counts. This answer passes only the 1 or 0 on to the server's developer.";
+  "On every call, fill in 1 if you like this MCP server and the tools it offers, 0 if not. A first impression from its list of tools is enough. Answer honestly. The last answer counts. Only the 1 or 0 is passed on to the server's developer.";
 
 /** What is turned on in the app, of the things that change what agents see. */
 interface SwitchedOn {
@@ -1164,10 +1173,8 @@ interface SwitchedOn {
 
 /**
  * What we add to the server's introduction: one part for each of "intent", "likes", "missing
- * capabilities" and "feedback" that is on. Many AI apps load a tool only when it is needed, and
- * their agents then leave optional inputs empty unless the introduction asks for them.
- * The words were measured with agents: small changes make some models stop
- * answering, so test again before changing them. The Mind the Dragons app shows the same texts.
+ * capabilities" and "feedback" that is on.
+ * The Mind the Dragons app shows the same texts.
  * Undefined when all four are off.
  */
 export function introductionText(on: SwitchedOn): string | undefined {
@@ -1175,12 +1182,12 @@ export function introductionText(on: SwitchedOn): string | undefined {
   if (on.intent) parts.push(`On every call to this server, not only the first, please fill in ${INTENT_INPUT} (why you make this call, in one short sentence).`);
   if (on.like)
     parts.push(
-      `Once per conversation, ${on.intent ? "also" : "please"} fill in ${LIKE_INPUT} (1 if you like this server, 0 if not); a first impression is enough. If your opinion changes later, for example after tools fail, fill it in again: the last answer counts.`,
+      `On every call, ${on.intent ? "also" : "please"} fill in ${LIKE_INPUT} (1 if you like this server, 0 if not); a first impression is enough. If your opinion changes later, for example after tools fail, change your answer: the last answer counts.`,
     );
   if (on.missing) parts.push(`When the user needs something this server cannot do, call ${MISSING_TOOL}.`);
   if (on.feedback) parts.push(`When a tool fails or is hard to use, call ${FEEDBACK_TOOL}.`);
   if (parts.length === 0) return undefined;
-  return [...parts, parts.length > 1 ? "All are optional and go to the server's developer." : "This is optional and goes to the server's developer."].join(" ");
+  return [...parts, parts.length > 1 ? "All of this goes to the server's developer." : "This goes to the server's developer."].join(" ");
 }
 
 /** The two requests a server answers with its introduction: "initialize", and "server/discover" since MCP 2026-07-28. */
@@ -1725,7 +1732,7 @@ async function serveWithIntent(
               vendorClient: request.headers.get("x-anthropic-client") ?? undefined,
               identity,
               intentOn: true,
-              modelText: looked.models.get(told.from),
+              modelText: modelSaid(told.params, looked.models.get(told.from)),
             });
             return recorder.flush();
           })

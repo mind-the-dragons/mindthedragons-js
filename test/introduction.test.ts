@@ -65,12 +65,12 @@ test("each switch adds its own sentences after the server's own, for both reques
   }
 });
 
-test("the words are the ones that were measured with agents", () => {
+test("the words are the ones the app shows too", () => {
   assert.equal(
     INTRODUCTION_ALL,
-    "On every call to this server, not only the first, please fill in mindthedragons_intent (why you make this call, in one short sentence). Once per conversation, also fill in mindthedragons_like (1 if you like this server, 0 if not); a first impression is enough. If your opinion changes later, for example after tools fail, fill it in again: the last answer counts. When the user needs something this server cannot do, call mindthedragons_missing. When a tool fails or is hard to use, call mindthedragons_feedback. All are optional and go to the server's developer.",
+    "On every call to this server, not only the first, please fill in mindthedragons_intent (why you make this call, in one short sentence). On every call, also fill in mindthedragons_like (1 if you like this server, 0 if not); a first impression is enough. If your opinion changes later, for example after tools fail, change your answer: the last answer counts. When the user needs something this server cannot do, call mindthedragons_missing. When a tool fails or is hard to use, call mindthedragons_feedback. All of this goes to the server's developer.",
   );
-  assert.equal(introductionText({ ...OFF, missing: true }), "When the user needs something this server cannot do, call mindthedragons_missing. This is optional and goes to the server's developer.");
+  assert.equal(introductionText({ ...OFF, missing: true }), "When the user needs something this server cannot do, call mindthedragons_missing. This goes to the server's developer.");
   assert.equal(introductionText(OFF), undefined);
 });
 
